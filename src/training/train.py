@@ -364,6 +364,9 @@ def log_and_verify_model(final_model: Pipeline, final_train: pd.DataFrame,
     """
     classes = config['features']['target_classes']
     example = to_bts_frame(final_train.head(5), config)
+    # MLflow infers string signatures; categorical dtype breaks the roundtrip
+    for col in example.select_dtypes(include='category').columns:
+        example[col] = example[col].astype(str)
     expected = final_model.predict(example)
     signature = mlflow.models.infer_signature(example, expected)
 
