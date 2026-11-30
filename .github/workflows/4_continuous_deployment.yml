@@ -65,7 +65,7 @@ jobs:
           docker run -d \
             --name "$PRODUCTION_CONTAINER" \
             --restart unless-stopped \
-            -p 8000:8000 \
+            -p 8080:8000 \
             -e MLFLOW_TRACKING_URI="$MLFLOW_TRACKING_URI" \
             -e MLFLOW_MODEL_NAME="$MLFLOW_MODEL_NAME" \
             -e MODEL_ALIAS="production" \
@@ -80,10 +80,10 @@ jobs:
 
           for i in $(seq 1 30); do
             if curl --fail --silent \
-              http://localhost:8000/health > /dev/null; then
+              http://localhost:8080/health > /dev/null; then
 
               echo "Production API is ready"
-              curl http://localhost:8000/health
+              curl http://localhost:8080/health
               exit 0
             fi
 
