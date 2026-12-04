@@ -64,17 +64,36 @@ models:
     type: RandomForestClassifier
     param_grid:
       n_estimators:
-      - 50
       - 100
+      - 200
       max_depth:
       - 15
+      - 25
       min_samples_split:
       - 5
+      min_samples_leaf:
+      - 1
+      - 5
       class_weight:
-      - null
       - balanced
+      - {on_time: 1, moderate_delay: 2, severe_delay: 5}
+      - {on_time: 1, moderate_delay: 3, severe_delay: 8}
       n_jobs:
       - -1
+  hist_gradient_boosting:
+    type: HistGradientBoostingClassifier
+    param_grid:
+      learning_rate:
+      - 0.05
+      - 0.1
+      max_iter:
+      - 200
+      - 400
+      max_depth:
+      - 8
+      - null
+      class_weight:
+      - balanced
   logistic_regression:
     type: LogisticRegression
     param_grid:
@@ -82,7 +101,7 @@ models:
       - 0.1
       - 1.0
       max_iter:
-      - 500
+      - 2000
       solver:
       - saga
       class_weight:
@@ -90,6 +109,7 @@ models:
 training:
   enabled_models:
   - random_forest
+  - hist_gradient_boosting
   - logistic_regression
   primary_metric: f1_macro
   output_dir: artifacts/training

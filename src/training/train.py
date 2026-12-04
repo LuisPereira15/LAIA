@@ -24,7 +24,7 @@ import pandas as pd
 import yaml
 from sklearn.base import BaseEstimator, clone
 from sklearn.dummy import DummyClassifier
-from sklearn.ensemble import RandomForestClassifier
+from sklearn.ensemble import RandomForestClassifier, HistGradientBoostingClassifier
 from sklearn.exceptions import ConvergenceWarning
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import confusion_matrix
@@ -271,7 +271,9 @@ def dataset_sha256(path: Path) -> str:
 
 def make_classifier(model_type: str, params: dict) -> BaseEstimator:
     """Create a classifier from its config type name and parameters."""
-    classifiers = {'RandomForestClassifier': RandomForestClassifier, 'LogisticRegression': LogisticRegression}
+    classifiers = {'RandomForestClassifier': RandomForestClassifier,
+               'LogisticRegression': LogisticRegression,
+               'HistGradientBoostingClassifier': HistGradientBoostingClassifier}
     return classifiers[model_type](**params)
 
 
