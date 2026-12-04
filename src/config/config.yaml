@@ -46,6 +46,19 @@ features:
   - on_time
   - moderate_delay
   - severe_delay
+  derived_binary:
+  - IS_WEEKEND
+  target_rate:
+  - ORIGIN_SEVERE_RATE
+  - ORIGIN_MODERATE_RATE
+  - DEST_SEVERE_RATE
+  - DEST_MODERATE_RATE
+  - CARRIER_SEVERE_RATE
+  - CARRIER_MODERATE_RATE
+  - ROUTE_SEVERE_RATE
+  - ROUTE_MODERATE_RATE
+  traffic:
+  - SCHEDULED_FLIGHTS_IN_HOUR
 models:
   random_forest:
     type: RandomForestClassifier

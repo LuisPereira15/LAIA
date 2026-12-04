@@ -7,6 +7,7 @@ from sklearn.ensemble import RandomForestClassifier
 
 from src.preprocessing.pipeline import (
     FlightInputAdapter,
+    base_feature_columns,
     build_pipeline,
     feature_columns,
 )
@@ -60,8 +61,8 @@ def valid_bts_frame():
     )
 
 
-def test_feature_columns(config):
-    columns = feature_columns(config)
+def test_base_feature_columns(config):
+    columns = base_feature_columns(config)
 
     assert columns == [
         "DEPARTURE_TIME",
@@ -77,12 +78,24 @@ def test_feature_columns(config):
     ]
 
 
+def test_feature_columns_includes_derived(config):
+    columns = feature_columns(config)
+
+    # Base features come first, then derived groups in order.
+    assert columns[: len(base_feature_columns(config))] == base_feature_columns(config)
+    assert "IS_WEEKEND" in columns
+    assert "ORIGIN_SEVERE_RATE" in columns
+    assert "ROUTE_MODERATE_RATE" in columns
+    assert "SCHEDULED_FLIGHTS_IN_HOUR" in columns
+
+
 def test_input_adapter_accepts_valid_bts_fields(config, valid_bts_frame):
     adapter = FlightInputAdapter(config)
 
     transformed = adapter.fit_transform(valid_bts_frame)
 
-    assert list(transformed.columns) == feature_columns(config)
+    # Adapter returns the raw base columns; derived ones are added by FeatureEngineer later.
+    assert list(transformed.columns) == base_feature_columns(config)
     assert len(transformed) == len(valid_bts_frame)
 
 

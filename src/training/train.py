@@ -31,7 +31,7 @@ from sklearn.metrics import confusion_matrix
 from sklearn.model_selection import ParameterGrid
 from sklearn.pipeline import Pipeline
 
-from src.preprocessing.pipeline import build_pipeline, feature_columns, to_bts_frame
+from src.preprocessing.pipeline import build_pipeline, feature_columns, base_feature_columns, to_bts_frame
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
@@ -131,7 +131,7 @@ def load_dataset(config: dict) -> pd.DataFrame:
     Reads only the columns the model needs, each with the smallest dtype that
     fits (see column_dtypes), so the full dataset fits in RAM in one go.
     """
-    columns = list(dict.fromkeys(['YEAR'] + feature_columns(config) + [config['features']['target']]))
+    columns = list(dict.fromkeys(['YEAR'] + base_feature_columns(config) + [config['features']['target']]))
     header = pd.read_csv(data_path(config), nrows=0)
     missing_columns = set(columns) - set(header.columns)
     if missing_columns:
@@ -213,7 +213,7 @@ def evaluate(model: Pipeline, frame: pd.DataFrame, config: dict) -> EvaluationRe
     classes = config['features']['target_classes']
     target = config['features']['target']
     started = time.perf_counter()
-    predictions = model.predict(frame[feature_columns(config)])
+    predictions = model.predict(frame[base_feature_columns(config)])
     if not np.isin(predictions, classes).all():
         raise ValueError('Model returned unexpected labels')
     cm = confusion_matrix(frame[target], predictions, labels=classes)
@@ -280,7 +280,7 @@ def fit_with_warnings(pipeline: Pipeline, frame: pd.DataFrame, config: dict) -> 
     started = time.perf_counter()
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter('always', ConvergenceWarning)
-        pipeline.fit(frame[feature_columns(config)], frame[config['features']['target']])
+        pipeline.fit(frame[base_feature_columns(config)], frame[config['features']['target']])
     messages = [str(w.message) for w in caught]
     converged = not any(issubclass(w.category, ConvergenceWarning) for w in caught)
     mlflow.log_param('converged', converged)
@@ -458,7 +458,7 @@ def train_all_models(config: dict, commit_sha: str | None = None) -> dict:
             raise RuntimeError('Final refit did not converge; model will not be registered')
         final_result = evaluate(final_model, test, config)
         log_evaluation(final_result, 'test', classes)
-        final_dummy = clone(dummy).fit(refit_train[feature_columns(config)], refit_train[config['features']['target']])
+        final_dummy = clone(dummy).fit(refit_train[base_feature_columns(config)], refit_train[config['features']['target']])
         log_evaluation(evaluate(final_dummy, test, config), 'dummy_test', classes)
         log_feature_importance(final_model)
 

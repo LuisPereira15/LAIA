@@ -11,7 +11,14 @@ from sklearn.utils.validation import check_is_fitted
 
 
 def feature_columns(config: dict) -> list[str]:
-    """Return the ordered list of model features (EDA names) from the config."""
+    """Full feature list (base + derived) consumed by the ColumnTransformer."""
+    f = config['features']
+    return (f['time_hhmm'] + f['temporal'] + f['categorical'] + f['numeric']
+            + f.get('derived_binary', []) + f.get('target_rate', []) + f.get('traffic', []))
+
+
+def base_feature_columns(config: dict) -> list[str]:
+    """Raw features expected in the input frame, before FeatureEngineer runs."""
     f = config['features']
     return f['time_hhmm'] + f['temporal'] + f['categorical'] + f['numeric']
 
@@ -19,7 +26,8 @@ def feature_columns(config: dict) -> list[str]:
 def _numeric_feature_columns(config: dict) -> list[str]:
     """Return every feature expected to hold a number, AIRLINE_ID included."""
     f = config['features']
-    return f['time_hhmm'] + f['temporal'] + f['numeric'] + ['AIRLINE_ID']
+    return (f['time_hhmm'] + f['temporal'] + f['numeric'] + ['AIRLINE_ID']
+            + f.get('derived_binary', []) + f.get('target_rate', []) + f.get('traffic', []))
 
 
 def _is_whole_number(values: pd.Series) -> pd.Series:
@@ -87,12 +95,12 @@ class FlightInputAdapter(BaseEstimator, TransformerMixin):
         calendar_missing = any(col not in data for col in ['MONTH', 'DAY_OF_WEEK'])
         if 'FL_DATE' not in data or not calendar_missing:
             return data
-        
+
         try:
             dates = pd.to_datetime(data['FL_DATE'], format='%Y-%m-%d', errors='raise')
         except (ValueError, TypeError) as exc:
             raise ValueError('FL_DATE must use YYYY-MM-DD') from exc
-        
+
         if dates.isna().any():
             raise ValueError('FL_DATE cannot be missing when deriving calendar features')
         if 'MONTH' not in data:
@@ -103,8 +111,8 @@ class FlightInputAdapter(BaseEstimator, TransformerMixin):
         return data
 
     def _keep_required_features(self, data: pd.DataFrame) -> pd.DataFrame:
-        """Keep only the model feature columns, failing if any are missing."""
-        required = feature_columns(self.config)
+        """Keep only the raw input features; derived columns are added later."""
+        required = base_feature_columns(self.config)
         missing = sorted(set(required) - set(data.columns))
         if missing:
             raise ValueError(f'Missing required features: {missing}')
@@ -112,7 +120,11 @@ class FlightInputAdapter(BaseEstimator, TransformerMixin):
 
     def _coerce_numeric_columns(self, data: pd.DataFrame) -> pd.DataFrame:
         """Convert every numeric column to finite float64, failing otherwise."""
-        for col in _numeric_feature_columns(self.config):
+        base_numeric = (self.config['features']['time_hhmm']
+                        + self.config['features']['temporal']
+                        + self.config['features']['numeric']
+                        + ['AIRLINE_ID'])
+        for col in base_numeric:
             try:
                 data[col] = pd.to_numeric(data[col], errors='raise').astype('float64')
             except (ValueError, TypeError) as exc:
@@ -129,12 +141,12 @@ class FlightInputAdapter(BaseEstimator, TransformerMixin):
             valid = _is_whole_number(hhmm) & (within_clock | (hhmm == 2400))
             if not valid.all():
                 raise ValueError(f'{col} must be valid HHMM (0000-2359 or 2400)')
-            
+
         for col, upper in [('MONTH', 12), ('DAY_OF_WEEK', 7)]:
             in_range = _is_whole_number(data[col]) & data[col].between(1, upper)
             if not in_range.all():
                 raise ValueError(f'{col} must be an integer from 1 to {upper}')
-            
+
         airline = data['AIRLINE_ID']
         if not (_is_whole_number(airline) & (airline > 0)).all():
             raise ValueError('AIRLINE_ID must be a positive integer identifier')
@@ -157,8 +169,8 @@ class FlightInputAdapter(BaseEstimator, TransformerMixin):
         return data
 
     def get_feature_names_out(self, input_features: list[str] | None = None) -> np.ndarray:
-        """Return the output feature names (EDA names)."""
-        return np.asarray(feature_columns(self.config), dtype=object)
+        """Return the output feature names (EDA names, base only)."""
+        return np.asarray(base_feature_columns(self.config), dtype=object)
 
 
 class HourExtractor(BaseEstimator, TransformerMixin):
@@ -181,6 +193,147 @@ class HourExtractor(BaseEstimator, TransformerMixin):
         if input_features is None:
             input_features = [f'time_{i}' for i in range(self.n_features_in_)]
         return np.asarray([f'{name}_hour' for name in input_features], dtype=object)
+
+
+class FeatureEngineer(BaseEstimator, TransformerMixin):
+    """Add derived features: IS_WEEKEND, target-rate encodings and traffic counts.
+
+    Target rates use monthly expanding mean during training: a row in month M
+    sees only training rows with MONTH < M (unseen -> global prior). At
+    inference, the frozen full-train rate is used. Traffic counts are learned
+    once on the training fold; unknown (airport, hour) pairs fall back to
+    the median count. All state is primitive and cloudpickle-safe.
+    """
+
+    def __init__(self, config: dict) -> None:
+        self.config = config
+
+    def fit(self, X: pd.DataFrame, y: pd.Series | None = None) -> 'FeatureEngineer':
+        """Learn monthly-expanding target rates and the traffic count table."""
+        self.fit_transform(X, y)
+        return self
+
+    def fit_transform(self, X: pd.DataFrame, y: pd.Series | None = None, **fit_params) -> pd.DataFrame:
+        """Fit the lookups and return the training frame with per-row monthly rates.
+
+        Uses monthly expanding mean so that row from month M never contributes
+        to its own rate; the classifier that follows sees the training-time view.
+        The frozen full-train rate is kept aside for inference-time `transform`.
+        """
+        if y is None:
+            raise ValueError('FeatureEngineer requires y during fit')
+        y_str = pd.Series(np.asarray(y), index=X.index).astype(str)
+
+        self.prior_ = (
+            float((y_str == 'severe_delay').mean()),
+            float((y_str == 'moderate_delay').mean()),
+        )
+
+        data = X.copy()
+        route_keys = data['ORIGIN_AIRPORT'].astype(str) + '_' + data['DEST_AIRPORT'].astype(str)
+        key_series = {
+            'ORIGIN':  data['ORIGIN_AIRPORT'].astype(str),
+            'DEST':    data['DEST_AIRPORT'].astype(str),
+            'CARRIER': data['AIRLINE_ID'].astype(str),
+            'ROUTE':   route_keys,
+        }
+        months = data['MONTH'].astype(int)
+
+        # Monthly-expanding rates for training; frozen full-train rates for inference.
+        self._frozen_rates_: dict[str, dict] = {}
+        for name, keys in key_series.items():
+            severe, moderate = self._monthly_expanding_rates(keys, months, y_str)
+            data[f'{name}_SEVERE_RATE'] = severe
+            data[f'{name}_MODERATE_RATE'] = moderate
+            self._frozen_rates_[name] = self._fit_frozen_rate(keys, y_str)
+
+        # Traffic has no target, so compute once on the training fold.
+        dep_hour = (data['DEPARTURE_TIME'].astype(float) // 100 % 24).astype(int)
+        counts = X.assign(_dep_hour=dep_hour).groupby(['ORIGIN_AIRPORT', '_dep_hour']).size()
+        self.traffic_ = {(str(origin), int(hour)): int(count)
+                         for (origin, hour), count in counts.items()}
+        self.traffic_prior_ = (float(np.median(list(self.traffic_.values())))
+                               if self.traffic_ else 0.0)
+        data['SCHEDULED_FLIGHTS_IN_HOUR'] = self._apply_traffic(data['ORIGIN_AIRPORT'], dep_hour)
+
+        # Weekend. BTS DAY_OF_WEEK is 1=Monday, so Saturday=6 and Sunday=7.
+        data['IS_WEEKEND'] = (data['DAY_OF_WEEK'] >= 6).astype('float64')
+
+        self.fitted_ = True
+        return data[feature_columns(self.config)]
+
+    def transform(self, X: pd.DataFrame) -> pd.DataFrame:
+        """Apply the frozen lookups to a new frame (validation, test, inference)."""
+        check_is_fitted(self)
+        data = X.copy()
+        data['IS_WEEKEND'] = (data['DAY_OF_WEEK'] >= 6).astype('float64')
+
+        route_keys = data['ORIGIN_AIRPORT'].astype(str) + '_' + data['DEST_AIRPORT'].astype(str)
+        key_series = {
+            'ORIGIN':  data['ORIGIN_AIRPORT'].astype(str),
+            'DEST':    data['DEST_AIRPORT'].astype(str),
+            'CARRIER': data['AIRLINE_ID'].astype(str),
+            'ROUTE':   route_keys,
+        }
+        for name, keys in key_series.items():
+            table = self._frozen_rates_[name]
+            pairs = [table.get(k, self.prior_) for k in keys]
+            data[f'{name}_SEVERE_RATE'] = np.asarray([p[0] for p in pairs], dtype='float64')
+            data[f'{name}_MODERATE_RATE'] = np.asarray([p[1] for p in pairs], dtype='float64')
+
+        dep_hour = (data['DEPARTURE_TIME'].astype(float) // 100 % 24).astype(int)
+        data['SCHEDULED_FLIGHTS_IN_HOUR'] = self._apply_traffic(data['ORIGIN_AIRPORT'], dep_hour)
+        return data[feature_columns(self.config)]
+
+    def _monthly_expanding_rates(self, keys: pd.Series, months: pd.Series,
+                                  y_str: pd.Series) -> tuple[np.ndarray, np.ndarray]:
+        """Return per-row (severe_rate, moderate_rate) using only earlier months per key."""
+        frame = pd.DataFrame({
+            'key': keys.astype(str).to_numpy(),
+            'month': months.astype(int).to_numpy(),
+            'severe': (y_str == 'severe_delay').to_numpy().astype('int64'),
+            'moderate': (y_str == 'moderate_delay').to_numpy().astype('int64'),
+        })
+        monthly = (frame.groupby(['key', 'month'])
+                        .agg(severe=('severe', 'sum'),
+                             moderate=('moderate', 'sum'),
+                             n=('severe', 'size'))
+                        .reset_index()
+                        .sort_values(['key', 'month']))
+
+        # Cumulative sum per key, then subtract current month -> strictly prior totals.
+        for col in ['severe', 'moderate', 'n']:
+            monthly[f'cum_{col}'] = monthly.groupby('key')[col].cumsum() - monthly[col]
+
+        safe_n = monthly['cum_n'].where(monthly['cum_n'] > 0)
+        monthly['severe_rate'] = (monthly['cum_severe'] / safe_n).fillna(self.prior_[0])
+        monthly['moderate_rate'] = (monthly['cum_moderate'] / safe_n).fillna(self.prior_[1])
+
+        lookup = {(row.key, row.month): (float(row.severe_rate), float(row.moderate_rate))
+                  for row in monthly.itertuples()}
+        pairs = [lookup[(k, m)] for k, m in zip(frame['key'], frame['month'])]
+        return (np.asarray([p[0] for p in pairs], dtype='float64'),
+                np.asarray([p[1] for p in pairs], dtype='float64'))
+
+    @staticmethod
+    def _fit_frozen_rate(keys: pd.Series, y_str: pd.Series) -> dict[str, tuple[float, float]]:
+        """Compute final full-train P(severe|key) and P(moderate|key), used at inference."""
+        frame = pd.DataFrame({'k': keys.astype(str).to_numpy(), 'y': y_str.to_numpy()})
+        severe = frame.groupby('k')['y'].apply(lambda s: (s == 'severe_delay').mean())
+        moderate = frame.groupby('k')['y'].apply(lambda s: (s == 'moderate_delay').mean())
+        return {key: (float(severe[key]), float(moderate[key])) for key in severe.index}
+
+    def _apply_traffic(self, origins: pd.Series, dep_hours: pd.Series) -> np.ndarray:
+        """Look up scheduled flights per (origin, hour), falling back to the median."""
+        return np.asarray(
+            [self.traffic_.get((str(o), int(h)), self.traffic_prior_)
+             for o, h in zip(origins, dep_hours)],
+            dtype='float64',
+        )
+
+    def get_feature_names_out(self, input_features: list[str] | None = None) -> np.ndarray:
+        """Return the output feature names (base + derived)."""
+        return np.asarray(feature_columns(self.config), dtype=object)
 
 
 def build_preprocessor(config: dict, linear: bool = False) -> ColumnTransformer:
@@ -212,23 +365,29 @@ def build_preprocessor(config: dict, linear: bool = False) -> ColumnTransformer:
     else:
         categorical_encoder = OrdinalEncoder(handle_unknown='use_encoded_value', unknown_value=-1)
 
-    # Distance: standard-scaled for linear, passed through untouched for trees.
+    # Numeric blocks: standard-scaled for linear, passed through untouched for trees.
     numeric_encoder = StandardScaler() if linear else 'passthrough'
+    rate_encoder = StandardScaler() if linear else 'passthrough'
+    traffic_encoder = StandardScaler() if linear else 'passthrough'
 
     return ColumnTransformer([
         ('time_hhmm', Pipeline(hour_steps), f['time_hhmm']),
         ('temporal', OneHotEncoder(handle_unknown='ignore'), f['temporal']),
         ('categorical', categorical_encoder, f['categorical']),
         ('numeric', numeric_encoder, f['numeric']),
+        ('derived_binary', 'passthrough', f.get('derived_binary', [])),
+        ('target_rate', rate_encoder, f.get('target_rate', [])),
+        ('traffic', traffic_encoder, f.get('traffic', [])),
     ], remainder='drop',
        # Linear: keep the one-hot output sparse (memory). Trees: force it dense.
        sparse_threshold=1.0 if linear else 0.0)
 
 
 def build_pipeline(config: dict, model: BaseEstimator) -> Pipeline:
-    """Assemble the full pipeline: input adapter -> preprocessor -> classifier."""
+    """Assemble the full pipeline: input adapter -> feature engineer -> preprocessor -> classifier."""
     return Pipeline([
         ('input', FlightInputAdapter(config)),
+        ('features', FeatureEngineer(config)),
         ('preprocessor', build_preprocessor(config, linear=isinstance(model, LogisticRegression))),
         ('classifier', model),
     ])
@@ -239,16 +398,22 @@ def to_bts_frame(frame: pd.DataFrame, config: dict) -> pd.DataFrame:
 
     The config stores the mapping as BTS -> EDA, so we invert it to
     EDA -> BTS and rename the columns back. Used to build the MLflow model
-    signature and the example request, which both use raw BTS names.
+    signature and the example request, which both use raw BTS names. Only
+    the base (raw) columns are returned; derived features are produced
+    inside the pipeline and must not appear in the request example.
     """
     bts_to_eda = config['features']['bts_to_eda_mapping']
     eda_to_bts = {eda_name: bts_name for bts_name, eda_name in bts_to_eda.items()}
 
     # Columns arrive with EDA names; rename the ones that have a BTS original.
-    result = frame[feature_columns(config)].rename(columns=eda_to_bts).copy()
+    result = frame[base_feature_columns(config)].rename(columns=eda_to_bts).copy()
 
-    # Re-assert float64 on the numeric columns, under whatever name they now carry.
-    for eda_name in _numeric_feature_columns(config):
-        column_name = eda_to_bts.get(eda_name, eda_name)  # BTS name if renamed, else unchanged
+    # Re-assert float64 on the numeric base columns, under whatever name they now carry.
+    base_numeric = (config['features']['time_hhmm']
+                    + config['features']['temporal']
+                    + config['features']['numeric']
+                    + ['AIRLINE_ID'])
+    for eda_name in base_numeric:
+        column_name = eda_to_bts.get(eda_name, eda_name)
         result[column_name] = result[column_name].astype('float64')
     return result
