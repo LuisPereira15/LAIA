@@ -96,7 +96,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     yield
 
 
-app = FastAPI(title='Flight Delay Severity API', version='2.0.0', lifespan=lifespan)
+app = FastAPI(title='Flight Delay Severity API', version='2.0.0', lifespan=lifespan, telemetry_config=None)
 
 @app.middleware('http')
 async def capture_raw_body(request: Request, call_next):
