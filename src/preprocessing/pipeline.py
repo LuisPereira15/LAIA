@@ -198,138 +198,188 @@ class HourExtractor(BaseEstimator, TransformerMixin):
 class FeatureEngineer(BaseEstimator, TransformerMixin):
     """Add derived features: IS_WEEKEND, target-rate encodings and traffic counts.
 
-    Target rates use monthly expanding mean during training: a row in month M
-    sees only training rows with MONTH < M (unseen -> global prior). At
-    inference, the frozen full-train rate is used. Traffic counts are learned
-    once on the training fold; unknown (airport, hour) pairs fall back to
-    the median count. All state is primitive and cloudpickle-safe.
+    Training and inference see DIFFERENT target rates on purpose (no leakage):
+
+    - ``fit_transform`` (training): monthly-expanding mean. A row in month M
+      only sees training rows from months < M. This is what the classifier fits on.
+    - ``transform`` (validation, test, live inference): the frozen full-train rate
+      per key, learned once at fit time. So the classifier never sees
+      its own month during training, and inference is a cheap lookup.
+
+    Traffic counts have no target, so one table is learned at fit and reused.
+    All stored state is primitive and cloudpickle-safe.
     """
 
     def __init__(self, config: dict) -> None:
         self.config = config
 
     def fit(self, X: pd.DataFrame, y: pd.Series | None = None) -> 'FeatureEngineer':
-        """Learn monthly-expanding target rates and the traffic count table."""
+        """Learn the lookups; discard the training-view frame."""
         self.fit_transform(X, y)
         return self
 
     def fit_transform(self, X: pd.DataFrame, y: pd.Series | None = None, **fit_params) -> pd.DataFrame:
-        """Fit the lookups and return the training frame with per-row monthly rates.
+        """Fit the lookups and return the training frame with anti-leakage rates.
 
-        Uses monthly expanding mean so that row from month M never contributes
-        to its own rate; the classifier that follows sees the training-time view.
-        The frozen full-train rate is kept aside for inference-time `transform`.
+        Two things happen here that ``transform`` alone cannot do:
+        1. Compute per-row target rates using only earlier months (expanding mean).
+        2. Save the full-train rates aside for later inference use.
         """
         if y is None:
             raise ValueError('FeatureEngineer requires y during fit')
+
+        # String target so equality checks are trivial.
         y_str = pd.Series(np.asarray(y), index=X.index).astype(str)
 
+        # Global priors: used when a key was never seen during training.
         self.prior_ = (
             float((y_str == 'severe_delay').mean()),
             float((y_str == 'moderate_delay').mean()),
         )
 
         data = X.copy()
-        route_keys = data['ORIGIN_AIRPORT'].astype(str) + '_' + data['DEST_AIRPORT'].astype(str)
-        key_series = {
-            'ORIGIN':  data['ORIGIN_AIRPORT'].astype(str),
-            'DEST':    data['DEST_AIRPORT'].astype(str),
-            'CARRIER': data['AIRLINE_ID'].astype(str),
-            'ROUTE':   route_keys,
-        }
-        months = data['MONTH'].astype(int)
 
-        # Monthly-expanding rates for training; frozen full-train rates for inference.
+        # One pass per grouping key (ORIGIN, DEST, CARRIER, ROUTE):
+        # - training rows get an expanding-mean rate (prior months only)
+        # - the frozen full-train rate is stored for inference
         self._frozen_rates_: dict[str, dict] = {}
-        for name, keys in key_series.items():
-            severe, moderate = self._monthly_expanding_rates(keys, months, y_str)
+        for name, keys in self._rate_keys(data).items():
+            severe, moderate = self._expanding_rates(keys, data['MONTH'], y_str)
             data[f'{name}_SEVERE_RATE'] = severe
             data[f'{name}_MODERATE_RATE'] = moderate
-            self._frozen_rates_[name] = self._fit_frozen_rate(keys, y_str)
+            self._frozen_rates_[name] = self._frozen_rate(keys, y_str)
 
-        # Traffic has no target, so compute once on the training fold.
-        dep_hour = (data['DEPARTURE_TIME'].astype(float) // 100 % 24).astype(int)
-        counts = X.assign(_dep_hour=dep_hour).groupby(['ORIGIN_AIRPORT', '_dep_hour']).size()
-        self.traffic_ = {(str(origin), int(hour)): int(count)
-                         for (origin, hour), count in counts.items()}
-        self.traffic_prior_ = (float(np.median(list(self.traffic_.values())))
-                               if self.traffic_ else 0.0)
-        data['SCHEDULED_FLIGHTS_IN_HOUR'] = self._apply_traffic(data['ORIGIN_AIRPORT'], dep_hour)
-
-        # Weekend. BTS DAY_OF_WEEK is 1=Monday, so Saturday=6 and Sunday=7.
-        data['IS_WEEKEND'] = (data['DAY_OF_WEEK'] >= 6).astype('float64')
+        # Traffic: no target involved, so one table works for train and inference.
+        self._fit_traffic(data)
+        data['SCHEDULED_FLIGHTS_IN_HOUR'] = self._traffic(data)
+        data['IS_WEEKEND'] = self._is_weekend(data)
 
         self.fitted_ = True
         return data[feature_columns(self.config)]
 
     def transform(self, X: pd.DataFrame) -> pd.DataFrame:
-        """Apply the frozen lookups to a new frame (validation, test, inference)."""
+        """Apply the frozen lookups: for validation, test and live inference."""
         check_is_fitted(self)
         data = X.copy()
-        data['IS_WEEKEND'] = (data['DAY_OF_WEEK'] >= 6).astype('float64')
 
-        route_keys = data['ORIGIN_AIRPORT'].astype(str) + '_' + data['DEST_AIRPORT'].astype(str)
-        key_series = {
-            'ORIGIN':  data['ORIGIN_AIRPORT'].astype(str),
-            'DEST':    data['DEST_AIRPORT'].astype(str),
-            'CARRIER': data['AIRLINE_ID'].astype(str),
-            'ROUTE':   route_keys,
-        }
-        for name, keys in key_series.items():
-            table = self._frozen_rates_[name]
-            pairs = [table.get(k, self.prior_) for k in keys]
-            data[f'{name}_SEVERE_RATE'] = np.asarray([p[0] for p in pairs], dtype='float64')
-            data[f'{name}_MODERATE_RATE'] = np.asarray([p[1] for p in pairs], dtype='float64')
+        # Frozen rate per key; unknown key falls back to the global prior.
+        for name, keys in self._rate_keys(data).items():
+            severe, moderate = self._lookup_rates(self._frozen_rates_[name], keys)
+            data[f'{name}_SEVERE_RATE'] = severe
+            data[f'{name}_MODERATE_RATE'] = moderate
 
-        dep_hour = (data['DEPARTURE_TIME'].astype(float) // 100 % 24).astype(int)
-        data['SCHEDULED_FLIGHTS_IN_HOUR'] = self._apply_traffic(data['ORIGIN_AIRPORT'], dep_hour)
+        data['SCHEDULED_FLIGHTS_IN_HOUR'] = self._traffic(data)
+        data['IS_WEEKEND'] = self._is_weekend(data)
         return data[feature_columns(self.config)]
 
-    def _monthly_expanding_rates(self, keys: pd.Series, months: pd.Series,
-                                  y_str: pd.Series) -> tuple[np.ndarray, np.ndarray]:
-        """Return per-row (severe_rate, moderate_rate) using only earlier months per key."""
-        frame = pd.DataFrame({
-            'key': keys.astype(str).to_numpy(),
-            'month': months.astype(int).to_numpy(),
-            'severe': (y_str == 'severe_delay').to_numpy().astype('int64'),
-            'moderate': (y_str == 'moderate_delay').to_numpy().astype('int64'),
-        })
-        monthly = (frame.groupby(['key', 'month'])
-                        .agg(severe=('severe', 'sum'),
-                             moderate=('moderate', 'sum'),
-                             n=('severe', 'size'))
-                        .reset_index()
-                        .sort_values(['key', 'month']))
+    # ------------------------------------------------------------------ keys
+    # Shared helpers used by BOTH fit_transform and transform.
 
-        # Cumulative sum per key, then subtract current month -> strictly prior totals.
+    @staticmethod
+    def _rate_keys(data: pd.DataFrame) -> dict[str, pd.Series]:
+        """The four grouping keys we track rates for (strings for safe dict lookup)."""
+        origin = data['ORIGIN_AIRPORT'].astype(str)
+        dest = data['DEST_AIRPORT'].astype(str)
+        return {
+            'ORIGIN':  origin,
+            'DEST':    dest,
+            'CARRIER': data['AIRLINE_ID'].astype(str),
+            'ROUTE':   origin + '_' + dest,
+        }
+
+    @staticmethod
+    def _is_weekend(data: pd.DataFrame) -> pd.Series:
+        """Saturday (6) or Sunday (7) in BTS encoding, as a 0.0/1.0 float column."""
+        return (data['DAY_OF_WEEK'] >= 6).astype('float64')
+
+    @staticmethod
+    def _dep_hour(data: pd.DataFrame) -> pd.Series:
+        """Scheduled hour of departure, 0-23."""
+        return (data['DEPARTURE_TIME'].astype(float) // 100 % 24).astype(int)
+
+    # ---------------------------------------------------------- target rates
+
+    def _expanding_rates(self, keys: pd.Series, months: pd.Series,
+                          y_str: pd.Series) -> tuple[np.ndarray, np.ndarray]:
+        """Per-row (severe_rate, moderate_rate) using only prior months for each key.
+
+        Steps:
+          1. Group by (key, month): how many severe/moderate labels and total rows.
+          2. Cumulative sum per key, sorted by month.
+          3. Subtract the current month's own contribution -> strictly prior totals.
+          4. Divide to get the rate; no prior data -> fall back to the global prior.
+          5. Join the per-(key, month) rate back to each row in original order.
+        """
+        # 1. Per (key, month) counts.
+        monthly = (
+            pd.DataFrame({
+                'key':      keys.astype(str).to_numpy(),
+                'month':    months.astype(int).to_numpy(),
+                'severe':   (y_str == 'severe_delay').to_numpy().astype('int64'),
+                'moderate': (y_str == 'moderate_delay').to_numpy().astype('int64'),
+            })
+            .groupby(['key', 'month'])
+            .agg(severe=('severe', 'sum'),
+                 moderate=('moderate', 'sum'),
+                 n=('severe', 'size'))
+            .reset_index()
+            .sort_values(['key', 'month'])
+        )
+
+        # 2 + 3. Running total per key, minus this month -> strictly prior view.
         for col in ['severe', 'moderate', 'n']:
             monthly[f'cum_{col}'] = monthly.groupby('key')[col].cumsum() - monthly[col]
 
+        # 4. Rate = prior positives / prior rows; empty prior -> global prior.
         safe_n = monthly['cum_n'].where(monthly['cum_n'] > 0)
-        monthly['severe_rate'] = (monthly['cum_severe'] / safe_n).fillna(self.prior_[0])
+        monthly['severe_rate']   = (monthly['cum_severe']   / safe_n).fillna(self.prior_[0])
         monthly['moderate_rate'] = (monthly['cum_moderate'] / safe_n).fillna(self.prior_[1])
 
+        # 5. Map (key, month) -> (severe_rate, moderate_rate), then look up per row.
         lookup = {(row.key, row.month): (float(row.severe_rate), float(row.moderate_rate))
                   for row in monthly.itertuples()}
-        pairs = [lookup[(k, m)] for k, m in zip(frame['key'], frame['month'])]
-        return (np.asarray([p[0] for p in pairs], dtype='float64'),
-                np.asarray([p[1] for p in pairs], dtype='float64'))
+        pairs = np.array([lookup[(k, m)]
+                          for k, m in zip(keys.astype(str), months.astype(int))])
+        return pairs[:, 0], pairs[:, 1]
 
     @staticmethod
-    def _fit_frozen_rate(keys: pd.Series, y_str: pd.Series) -> dict[str, tuple[float, float]]:
-        """Compute final full-train P(severe|key) and P(moderate|key), used at inference."""
-        frame = pd.DataFrame({'k': keys.astype(str).to_numpy(), 'y': y_str.to_numpy()})
-        severe = frame.groupby('k')['y'].apply(lambda s: (s == 'severe_delay').mean())
-        moderate = frame.groupby('k')['y'].apply(lambda s: (s == 'moderate_delay').mean())
-        return {key: (float(severe[key]), float(moderate[key])) for key in severe.index}
+    def _frozen_rate(keys: pd.Series, y_str: pd.Series) -> dict[str, tuple[float, float]]:
+        """Full-train P(severe|key) and P(moderate|key), used at inference time.
 
-    def _apply_traffic(self, origins: pd.Series, dep_hours: pd.Series) -> np.ndarray:
-        """Look up scheduled flights per (origin, hour), falling back to the median."""
-        return np.asarray(
-            [self.traffic_.get((str(o), int(h)), self.traffic_prior_)
-             for o, h in zip(origins, dep_hours)],
-            dtype='float64',
-        )
+        One boolean mask per class, grouped by key, averaged: the mean of a
+        True/False series is the fraction of True rows.
+        """
+        key_str = keys.astype(str)
+        severe_by_key   = (y_str == 'severe_delay').groupby(key_str).mean()
+        moderate_by_key = (y_str == 'moderate_delay').groupby(key_str).mean()
+        return {key: (float(severe_by_key[key]), float(moderate_by_key[key]))
+                for key in severe_by_key.index}
+
+    def _lookup_rates(self, table: dict, keys: pd.Series) -> tuple[np.ndarray, np.ndarray]:
+        """Look up (severe, moderate) rate per key; unknown key -> global prior."""
+        pairs = np.array([table.get(k, self.prior_) for k in keys], dtype='float64')
+        return pairs[:, 0], pairs[:, 1]
+
+
+    def _fit_traffic(self, data: pd.DataFrame) -> None:
+        """Count scheduled flights per (origin, hour) across the whole train fold.
+
+        Stored as a plain dict so inference is a fast O(1) lookup per row.
+        An unseen (origin, hour) at inference time falls back to the median count.
+        """
+        dep_hour = self._dep_hour(data)
+        counts = data.assign(_hour=dep_hour).groupby(['ORIGIN_AIRPORT', '_hour']).size()
+        self.traffic_ = {(str(origin), int(hour)): int(count)
+                         for (origin, hour), count in counts.items()}
+        self.traffic_prior_ = (float(np.median(list(self.traffic_.values())))
+                               if self.traffic_ else 0.0)
+
+    def _traffic(self, data: pd.DataFrame) -> np.ndarray:
+        """Look up traffic for each row; unknown (origin, hour) -> median count."""
+        origins = data['ORIGIN_AIRPORT'].astype(str)
+        hours = self._dep_hour(data)
+        return np.array([self.traffic_.get((o, int(h)), self.traffic_prior_)
+                         for o, h in zip(origins, hours)], dtype='float64')
 
     def get_feature_names_out(self, input_features: list[str] | None = None) -> np.ndarray:
         """Return the output feature names (base + derived)."""
