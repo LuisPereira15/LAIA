@@ -73,7 +73,7 @@ models:
       n_estimators: [300]
       max_depth: [25, 50]              
       min_samples_split: [5]
-      min_samples_leaf: [1, 10, 50]      # higher -> less variance (tighter CI)
+      min_samples_leaf: [10, 50]      # higher -> less variance (tighter CI)
       max_features: [sqrt]
       class_weight:
         - balanced                        # aggressive (~14x on severe)
