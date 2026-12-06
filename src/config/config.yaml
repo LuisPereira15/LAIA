@@ -71,7 +71,7 @@ models:
     # 1 x 2 x 1 x 3 x 1 x 3 = 18 configs.
     param_grid:
       n_estimators: [300]
-      max_depth: [25, 100]              
+      max_depth: [25, 50]              
       min_samples_split: [5]
       min_samples_leaf: [1, 10, 50]      # higher -> less variance (tighter CI)
       max_features: [sqrt]
@@ -79,7 +79,6 @@ models:
         - balanced                        # aggressive (~14x on severe)
         - {on_time: 1, moderate_delay: 2, severe_delay: 4}
         - {on_time: 1, moderate_delay: 3, severe_delay: 6}
-      n_jobs: [-1]
 
 training:
   enabled_models:
