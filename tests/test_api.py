@@ -212,3 +212,113 @@ def test_labels_accepts_minimal_payload(client):
 
     assert response.status_code == 200
     assert response.json()["status"] == "ok"
+
+
+def test_three_flights_in_sqlite(client, valid_instance, tmp_path, monkeypatch):
+    from contextlib import closing
+    from src.monitoring.store import Journal, read_batch
+
+    path = tmp_path / 'events.sqlite'
+    monkeypatch.setattr(app.state, 'journal', Journal(path), raising=False)
+    batch = {'mode': 'sandbox', 'request_id': 'example'}
+    flights = [valid_instance | {'ORIGIN': origin} for origin in ('ATL', 'JFK', 'ORD')]
+    response = client.post('/classify', json={**batch, 'instances': flights})
+    assert response.status_code == 200
+    predictions = response.json()['classifications']
+    assert predictions == ['on_time', 'moderate_delay', 'severe_delay']
+
+    # Reopen the file and switch model version before feedback arrives.
+    app.state.journal = Journal(path)
+    monkeypatch.setattr(app.state, 'model_version', '8')
+
+    def check_size(step, size, expected_status):
+        with closing(app.state.journal.connect()) as db:
+            saved, _, matches, status = read_batch(db, **batch)
+        assert saved['version'] == '7'
+        assert [row['prediction'] for row in saved['rows']] == predictions
+        assert [row['origin'] for row in saved['rows']] == ['ATL', 'JFK', 'ORD']
+        assert len(matches) == size
+        assert status == expected_status
+        print(f'{step} -> sandbox {size}/3 ({status})')
+        return matches
+
+    def deliver(mode, labels):
+        feedback = {**batch, 'mode': mode, 'labels': labels}
+        assert client.post('/labels', json=feedback).status_code == 200
+
+    check_size('1. SQLite reaberto, previsões da versão 7', 0, 'pending')
+    deliver('live', predictions)
+    check_size('2. Labels live com o mesmo request_id', 0, 'pending')
+    deliver('sandbox', ['on_time', 'moderate_delay'])
+    check_size('3. Entrega incompleta', 0, 'unverified')
+    actual = ['on_time', 'severe_delay', 'moderate_delay']
+    deliver('sandbox', actual)
+    matches = check_size('4. Entrega completa', 3, 'matched')
+    assert matches == dict(enumerate(actual))
+    deliver('sandbox', actual)
+    assert check_size('5. Entrega repetida', 3, 'matched') == matches
+
+    with closing(app.state.journal.connect()) as db:
+        count, = db.execute("SELECT COUNT(*) FROM events WHERE mode='sandbox' AND kind='labels'").fetchone()
+        assert count == 2  # Incomplete and complete. The retry added no row.
+    for i, flight in enumerate(flights):
+        print(f"{flight['ORIGIN']} | previsão {predictions[i]} | real {matches[i]}")
+
+
+def test_storage_failure_keeps_predictions_but_requests_label_retry(client, valid_instance, tmp_path, monkeypatch):
+    import sqlite3
+    from src.monitoring.store import Journal
+
+    journal = Journal(tmp_path / 'events.sqlite')
+    monkeypatch.setattr(app.state, 'journal', journal, raising=False)
+
+    def fail_write(*args):
+        raise sqlite3.OperationalError('Storage unavailable')
+
+    monkeypatch.setattr(journal, 'append', fail_write)
+    response = client.post('/classify', json={'instances': [valid_instance]})
+    assert response.status_code == 200
+    assert response.json()['classifications'] == ['on_time']
+    assert client.post('/labels', json={'labels': ['on_time']}).status_code == 503
+
+
+def test_monitoring_follows_two_flights_across_restart(client, valid_instance, tmp_path, monkeypatch):
+    from contextlib import closing
+    from src.monitoring.store import Journal
+    from src.monitoring.report import report
+
+    path = tmp_path / 'events.sqlite'
+    monkeypatch.setattr(app.state, 'journal', Journal(path), raising=False)
+    batch = {'mode': 'sandbox', 'request_id': 'r1'}
+    flights = [valid_instance, valid_instance | {'ORIGIN': 'JFK', 'DISTANCE': None}]
+    feedback = {'labels': ['on_time', 'severe_delay'],
+                'outcomes': [{'ARR_DELAY': -11.0}, {'ARR_DELAY': 88.0}]}
+
+    def summary():
+        with closing(Journal(path).connect()) as db:
+            day, = db.execute("SELECT substr(received,1,10) FROM events WHERE kind='prediction' LIMIT 1").fetchone()
+            return report(db, 'sandbox', None, day)['versions']['7']
+
+    for _ in range(2):
+        response = client.post('/classify', json={**batch, 'instances': flights})
+        assert response.json()['classifications'] == ['on_time', 'moderate_delay']
+    print('1. /classify (ATL, JFK) ->', response.json()['classifications'])
+    before = summary()['groups']['all']
+    print(f"   Antes de /labels: {before['matched']}/{before['flights']} voos com resultado real.")
+    assert before['coverage'] == 0
+    app.state.journal = Journal(path)
+    client.post('/labels', json={**batch, 'mode': 'live', **feedback})
+    assert summary()['groups']['all']['f1_macro'] is None
+    app.state.model_version = '8'
+    for delivery in (1, 2):
+        assert client.post('/labels', json={**batch, **feedback}).status_code == 200
+        group = summary()['groups']['all']
+        correct = sum(row[i] for i, row in enumerate(group['matrix']))
+        print(f"   Entrega {delivery} de /labels {feedback['labels']}: "
+              f"{group['matched']}/{group['flights']} voos avaliados, {correct} acerto(s).")
+    result = summary()
+    assert result['groups']['all']['matched'] == result['groups']['all']['flights'] == 2
+    assert result['groups']['origin/JFK']['matrix'][2][1] == 1
+    assert result['groups']['origin/JFK']['severe_recall'] == 0
+    assert result['groups']['origin/ATL']['severe_recall'] is None
+    assert result['imputations'] == {'DISTANCE': 1}

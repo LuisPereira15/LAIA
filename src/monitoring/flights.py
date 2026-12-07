@@ -1,0 +1,45 @@
+"""Build the ordered flight records saved with a prediction batch."""
+import hashlib
+import json
+import math
+from src.monitoring.matching import flight_id
+
+def carrier_id(value):
+    try:
+        number = float(value)
+        if number.is_integer() and number > 0:
+            return str(int(number))
+    except (ValueError, TypeError, OverflowError):
+        pass
+    return 'unknown'
+
+
+def input_groups(origin, carrier, distance):
+    try:
+        miles = float(distance)
+    except (ValueError, TypeError, OverflowError):
+        miles = math.nan
+    distance_bin = 'unknown'
+    if math.isfinite(miles) and miles > 0:
+        distance_bin = '<500' if miles < 500 else ('500-1499' if miles < 1500 else '1500+')
+    return {'origin': str(origin or '').strip().upper() or 'unknown',
+            'carrier': carrier_id(carrier), 'distance_band': distance_bin}
+
+
+def prediction_batch(instances, predictions, fallbacks, imputations, version):
+    """Record one row per flight, in the same order as the API response."""
+    rows = []
+    fingerprint = hashlib.sha256()
+    for flight, label, fallback, missing in zip(instances, predictions, fallbacks, imputations, strict=True):
+        raw = flight.model_dump(mode='json')
+        # Distinguish changed inputs even if they produce the same predictions.
+        fingerprint.update(json.dumps(raw, sort_keys=True).encode() + b'\n')
+        rows.append({
+            **input_groups(flight.ORIGIN, flight.OP_CARRIER_AIRLINE_ID, flight.DISTANCE),
+            'id': flight_id(raw.get('flight_id')),
+            'carrier_code': raw.get('OP_UNIQUE_CARRIER'),
+            'prediction': label,
+            'fallback': fallback,
+            'imputed': missing,
+        })
+    return {'version': str(version), 'rows': rows, 'inputs_sha256': fingerprint.hexdigest()}

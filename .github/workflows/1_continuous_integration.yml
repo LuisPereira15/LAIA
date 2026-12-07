@@ -43,6 +43,7 @@ jobs:
             dev python -m pytest \
               tests/test_train.py \
               tests/test_api.py \
+              tests/test_monitoring*.py \
               -v \
               -p no:cacheprovider
 
