@@ -24,7 +24,7 @@ import pandas as pd
 import yaml
 from sklearn.base import BaseEstimator, clone
 from sklearn.dummy import DummyClassifier
-from sklearn.ensemble import RandomForestClassifier
+from sklearn.ensemble import RandomForestClassifier, HistGradientBoostingClassifier
 from sklearn.exceptions import ConvergenceWarning
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import confusion_matrix
@@ -77,6 +77,12 @@ def validate_config(config: dict) -> None:
         raise ValueError('Unsupported primary_metric')
     if config['training']['minimum_improvement_over_dummy'] < 0:
         raise ValueError('minimum_improvement_over_dummy must be nonnegative')
+    training = config['training']
+    if not isinstance(training.get('refit_on_train_and_test', False), bool):
+        raise ValueError('refit_on_train_and_test must be a boolean')
+    size = training.get('refit_full_sample_size')
+    if size is not None and size < len(config['features']['target_classes']):
+        raise ValueError('refit_full_sample_size must allow at least one row per target class, or be null')
 
 
 def data_path(config: dict) -> Path:
@@ -88,12 +94,15 @@ def partition_mask(df: pd.DataFrame, config: dict, partition: str) -> pd.Series:
     """Return a boolean mask selecting the rows of a temporal partition.
 
     Partitions: train (train year, before validation month), validation
-    (train year, from validation month), refit (whole train year), test (test year).
+    (train year, from validation month), refit (whole train year),
+    test (test year), refit_full (train year + test year combined).
     """
     d = config['data']
     year = df['YEAR']
     if partition == 'test':
         return year == d['test_year']
+    if partition == 'refit_full':
+        return year.isin([d['train_year'], d['test_year']])
     in_train_year = year == d['train_year']
     if partition == 'train':
         return in_train_year & (df['MONTH'] < d['validation_start_month'])
@@ -271,7 +280,9 @@ def dataset_sha256(path: Path) -> str:
 
 def make_classifier(model_type: str, params: dict) -> BaseEstimator:
     """Create a classifier from its config type name and parameters."""
-    classifiers = {'RandomForestClassifier': RandomForestClassifier, 'LogisticRegression': LogisticRegression}
+    classifiers = {'RandomForestClassifier': RandomForestClassifier,
+               'LogisticRegression': LogisticRegression,
+               'HistGradientBoostingClassifier': HistGradientBoostingClassifier}
     return classifiers[model_type](**params)
 
 
@@ -402,10 +413,12 @@ def train_all_models(config: dict, commit_sha: str | None = None) -> dict:
 
     Steps: load and validate the dataset, draw the train/validation/test
     samples, train a dummy baseline, grid-search every enabled model on
-    validation, pick the best converged one, refit it on the full train year,
-    evaluate once on the test year, verify the saved model reloads, then
-    register it under the ``commit-<sha>`` alias. Promotion to staging and
-    production is a separate step (see model_promotion).
+    validation, pick the best converged one, refit it on the full train year
+    and evaluate once on the test year (honest metrics). Then, if
+    ``refit_on_train_and_test`` is enabled, refit a separate production model
+    on train_year + test_year with the same hyperparameters, verify it
+    reloads, and register that model under the ``commit-<sha>`` alias.
+    Promotion to staging and production is a separate step (see model_promotion).
 
     Returns:
         A summary dict, also saved to MLflow and to the local output dir.
@@ -430,6 +443,13 @@ def train_all_models(config: dict, commit_sha: str | None = None) -> dict:
     test = sample_partition(df, config, 'test', cfg['test_sample_size'])
     refit_train = (sample_partition(df, config, 'refit', cfg['sample_size'])
                    if config['training']['refit_on_full_train_year'] else train)
+    # Production refit covers train_year + test_year. The honest test metrics
+    # still come from the refit_train model (below), not from this one.
+    refit_full_train = (sample_partition(df, config, 'refit_full',
+                                         config['training'].get('refit_full_sample_size'))
+                        if config['training'].get('refit_on_train_and_test', False)
+                        else None)
+
     del df  # free the full dataset; only the samples are needed from here on
 
     common_tags = {'commit_sha': commit, 'training_group': uuid.uuid4().hex, 'dataset_sha256': fingerprint}
@@ -451,19 +471,41 @@ def train_all_models(config: dict, commit_sha: str | None = None) -> dict:
     with mlflow.start_run(run_name=f'final_{commit[:7]}',
                           tags={**common_tags, 'role': 'final', 'selected_run_id': best['run_id']}) as run:
         final_run_id = run.info.run_id
-        mlflow.log_params({'selected_model': best['model'], **best['params'], 'train_rows': len(refit_train),
-                           'test_rows': len(test),
-                           'refit_on_full_train_year': config['training']['refit_on_full_train_year']})
+        production_refit_rows = len(refit_full_train) if refit_full_train is not None else len(refit_train)
+        mlflow.log_params({'selected_model': best['model'], **best['params'],
+                           'train_rows': len(refit_train), 'test_rows': len(test),
+                           'refit_on_full_train_year': config['training']['refit_on_full_train_year'],
+                           'refit_on_train_and_test': config['training'].get('refit_on_train_and_test', False),
+                           'production_refit_rows': production_refit_rows})
+
+        # 1. TEST model: fit on refit_train (train_year only), evaluate on test.
+        #    These metrics are the honest report: the test year is unseen here.
         if not fit_with_warnings(final_model, refit_train, config):
             raise RuntimeError('Final refit did not converge; model will not be registered')
         final_result = evaluate(final_model, test, config)
         log_evaluation(final_result, 'test', classes)
-        final_dummy = clone(dummy).fit(refit_train[base_feature_columns(config)], refit_train[config['features']['target']])
+        final_dummy = clone(dummy).fit(refit_train[base_feature_columns(config)],
+                                        refit_train[config['features']['target']])
         log_evaluation(evaluate(final_dummy, test, config), 'dummy_test', classes)
-        log_feature_importance(final_model)
 
-        # Log the model artifact and prove it reloads and handles unknown categories.
-        info, example, expected = log_and_verify_model(final_model, refit_train, config)
+        # 2. PRODUCTION model: if refit_on_train_and_test is enabled, refit on
+        #    train_year + test_year with the same hyperparameters and serve
+        #    that model. Otherwise reuse the test model.
+        if refit_full_train is not None:
+            production_model = build_pipeline(
+                config, make_classifier(config['models'][best['model']]['type'], best['params']))
+            if not fit_with_warnings(production_model, refit_full_train, config):
+                raise RuntimeError('Production refit did not converge; model will not be registered')
+            registered_source = 'refit_full (train_year + test_year)'
+        else:
+            production_model = final_model
+            registered_source = 'refit (train_year only)'
+        mlflow.log_param('registered_model_source', registered_source)
+        log_feature_importance(production_model)
+
+        # 3. Log and verify the PRODUCTION model (never the test-only one).
+        source_train = refit_full_train if refit_full_train is not None else refit_train
+        info, example, expected = log_and_verify_model(production_model, source_train, config)
         if dataset_sha256(data_path(config)) != fingerprint:
             raise RuntimeError('Dataset changed during training; refusing to register')
 
@@ -471,10 +513,12 @@ def train_all_models(config: dict, commit_sha: str | None = None) -> dict:
         summary = {
             'commit_sha': commit, 'dataset_sha256': fingerprint,
             'sample_counts': {'train': len(train), 'refit': len(refit_train),
-                              'validation': len(validation), 'test': len(test)},
+                              'validation': len(validation), 'test': len(test),
+                              'production_refit': production_refit_rows},
             'selected': best, 'candidates': candidate_results,
             'dummy_validation_run_id': dummy_run_id, 'dummy_validation_score': reference_score,
             'final_run_id': final_run_id, 'test_metrics': final_result[0],
+            'registered_model_source': registered_source,
             'model_uri': info.model_uri, 'reload_verified': True,
             'versions': {name: importlib.metadata.version(name) for name in ['scikit-learn', 'pandas', 'numpy', 'mlflow']},
         }

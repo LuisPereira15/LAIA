@@ -7,6 +7,12 @@ instance the model still cannot score falls back to a default label. Every
 request therefore returns exactly one valid label per instance.
 """
 
+# Shim: fastapi 0.162 calls opentelemetry._logs.get_logger with legacy
+# positional args that OTel 1.46 no longer accepts. Wrap it so the app works.
+from opentelemetry import _logs as _otel_logs
+_original_get_logger = _otel_logs.get_logger
+_otel_logs.get_logger = lambda name, *args, **kwargs: _original_get_logger(name)
+
 import asyncio
 import json
 import logging

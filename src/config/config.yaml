@@ -1,19 +1,24 @@
-# Sampling preserves observed class proportions. Use null for a full validation/test set.
+# Training, features and MLflow for the flight delay severity model.
+# Sampling preserves observed class proportions per partition.
 
 mlflow:
   tracking_uri: http://10.17.0.238:5000
   experiment_name: flight-delay-severity
   model_name: flight-delay-classifier
+
 data:
   processed_path: src/data/processed/cleaned_flights_data.csv
-  sample_size: 500000
-  test_year: 2023
+  # 2M total with 60/20/20 split across the temporal partitions.
+  # Train: 2022 Jan-Sep. Validation: 2022 Oct-Dec. Test: 2023.
+  sample_size: 1200000
+  validation_sample_size: 400000
+  test_sample_size: 400000
   train_year: 2022
-  random_seed: 42
+  test_year: 2023
   validation_start_month: 10
-  validation_sample_size: 200000
-  test_sample_size: 500000
+  random_seed: 42
   chunksize: 200000
+
 features:
   bts_to_eda_mapping:
     OP_CARRIER_AIRLINE_ID: AIRLINE_ID
@@ -27,71 +32,60 @@ features:
     MONTH: MONTH
     DAY_OF_WEEK: DAY_OF_WEEK
     DISTANCE: DISTANCE
-  categorical:
-  - AIRLINE_ID
-  - ORIGIN_AIRPORT
-  - ORIGIN_STATE
-  - DEST_AIRPORT
-  - DEST_STATE
-  numeric:
-  - DISTANCE
-  temporal:
-  - MONTH
-  - DAY_OF_WEEK
-  time_hhmm:
-  - DEPARTURE_TIME
-  - ARRIVAL_TIME
   target: ARR_DELAY_CATEGORY
   target_classes:
-  - on_time
-  - moderate_delay
-  - severe_delay
+    - on_time
+    - moderate_delay
+    - severe_delay
+  time_hhmm:
+    - DEPARTURE_TIME
+    - ARRIVAL_TIME
+  temporal:
+    - MONTH
+    - DAY_OF_WEEK
+  categorical:
+    - AIRLINE_ID
+    - ORIGIN_AIRPORT
+    - ORIGIN_STATE
+    - DEST_AIRPORT
+    - DEST_STATE
+  numeric:
+    - DISTANCE
   derived_binary:
-  - IS_WEEKEND
+    - IS_WEEKEND
   target_rate:
-  - ORIGIN_SEVERE_RATE
-  - ORIGIN_MODERATE_RATE
-  - DEST_SEVERE_RATE
-  - DEST_MODERATE_RATE
-  - CARRIER_SEVERE_RATE
-  - CARRIER_MODERATE_RATE
-  - ROUTE_SEVERE_RATE
-  - ROUTE_MODERATE_RATE
+    - ORIGIN_SEVERE_RATE
+    - ORIGIN_MODERATE_RATE
+    - DEST_SEVERE_RATE
+    - DEST_MODERATE_RATE
+    - CARRIER_SEVERE_RATE
+    - CARRIER_MODERATE_RATE
+    - ROUTE_SEVERE_RATE
+    - ROUTE_MODERATE_RATE
   traffic:
-  - SCHEDULED_FLIGHTS_IN_HOUR
+    - SCHEDULED_FLIGHTS_IN_HOUR
+
 models:
   random_forest:
     type: RandomForestClassifier
+    # Focused grid from last night's winners: {1,3,6} class_weight was the
+    # clear best (val f1 ~0.390). We try both min_samples_leaf values to
+    # confirm which one deserves production. 1 x 1 x 1 x 2 x 1 x 1 = 2 configs.
     param_grid:
-      n_estimators:
-      - 50
-      - 100
-      max_depth:
-      - 15
-      min_samples_split:
-      - 5
+      n_estimators: [300]
+      max_depth: [25]
+      min_samples_split: [5]
+      min_samples_leaf: [10, 50]
+      max_features: [sqrt]
       class_weight:
-      - null
-      - balanced
-      n_jobs:
-      - -1
-  logistic_regression:
-    type: LogisticRegression
-    param_grid:
-      C:
-      - 0.1
-      - 1.0
-      max_iter:
-      - 500
-      solver:
-      - saga
-      class_weight:
-      - balanced
+        - {on_time: 1, moderate_delay: 3, severe_delay: 6}
+
 training:
   enabled_models:
-  - random_forest
-  - logistic_regression
+    - random_forest
   primary_metric: f1_macro
   output_dir: artifacts/training
   refit_on_full_train_year: true
+  refit_on_train_and_test: true
+  refit_full_sample_size: 2500000
   minimum_improvement_over_dummy: 0.0
