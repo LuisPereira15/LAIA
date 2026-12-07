@@ -17,6 +17,9 @@ class Settings:
     # Large requests are predicted in chunks of this size to keep memory stable.
     batch_size: int = int(os.getenv('API_BATCH_SIZE'))
 
+    # Unset to disable the SQLite prediction and feedback journal.
+    monitor_db: str | None = os.getenv('MONITOR_DB')
+
     # Debug-only: when true, the first `capture_raw_max` payloads received at
     # /classify and /labels are appended to /app/logs/raw_requests/<date>.jsonl.
     # Defaults off so production deployments never write capture files.

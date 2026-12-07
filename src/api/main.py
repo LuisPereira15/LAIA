@@ -16,6 +16,7 @@ _otel_logs.get_logger = lambda name, *args, **kwargs: _original_get_logger(name)
 import asyncio
 import json
 import logging
+import sqlite3
 import threading
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -25,13 +26,17 @@ from pathlib import Path
 import mlflow
 import mlflow.sklearn
 import pandas as pd
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 from mlflow import MlflowClient
 from sklearn.pipeline import Pipeline
 
 from src.api.schemas import ClassifyRequest, ClassifyResponse, LabelsRequest
 from src.api.settings import settings
+from src.monitoring.flights import prediction_batch
+from src.monitoring.store import Journal
+from prometheus_client import Counter, Histogram, make_asgi_app
+from time import perf_counter
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(name)s: %(message)s')
 logger = logging.getLogger('flight_api')
@@ -98,11 +103,31 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     logger.info('Loading %s (alias @%s -> version %s)', model_uri, settings.model_alias, version)
     app.state.model = mlflow.sklearn.load_model(model_uri)
     app.state.model_version = version
+    path = settings.monitor_db
+    app.state.journal = Journal(path) if path else None
     logger.info('Model loaded: %s version %s', settings.model_name, version)
     yield
 
 
 app = FastAPI(title='Flight Delay Severity API', version='2.0.0', lifespan=lifespan)
+app.mount('/metrics', make_asgi_app())
+latency = Histogram('flight_api_request_seconds', 'Request duration', ['route', 'status'])
+storage_errors = Counter('flight_monitor_storage_errors', 'Failed prediction writes')
+
+
+@app.middleware('http')
+async def observe_latency(request: Request, call_next):
+    route = request.url.path
+    if route not in CAPTURE_PATHS:
+        return await call_next(request)
+    start = perf_counter()
+    status = 500
+    try:
+        response = await call_next(request)
+        status = response.status_code
+        return response
+    finally:
+        latency.labels(route, str(status)).observe(perf_counter() - start)
 
 @app.middleware('http')
 async def capture_raw_body(request: Request, call_next):
@@ -136,40 +161,46 @@ async def capture_raw_body(request: Request, call_next):
 
 
 def clean_value(field: str, raw: object) -> object:
-    """Return a usable value for one model field, or the field's safe default.
-
-    Null, missing and clearly invalid values (wrong type, empty string,
-    non-positive distance, out-of-range HHMM time) fall back to the default.
-    """
-    default = DEFAULTS[field]
+    """Return the cleaned input, or None if the model needs a default."""
     if raw is None:
-        return default
+        return None
     try:
         if field in ('CRS_DEP_TIME', 'CRS_ARR_TIME'):
             value = int(float(raw))
             valid = (0 <= value <= 2359 and value % 100 < 60) or value == 2400
-            return value if valid else default
+            return value if valid else None
         if field == 'OP_CARRIER_AIRLINE_ID':
             value = int(float(raw))
-            return value if value > 0 else default
+            return value if value > 0 else None
         if field == 'DISTANCE':
             value = float(raw)
-            return value if value > 0 else default
+            return value if value > 0 else None
         if field == 'FL_DATE':
             text = str(raw)
             date.fromisoformat(text)  # raises if not a YYYY-MM-DD date
             return text
         text = str(raw).strip()  # ORIGIN, DEST and the state codes
-        return text if text else default
-    except (ValueError, TypeError):
-        return default
+        return text if text else None
+    except (ValueError, TypeError, OverflowError):
+        return None
 
 
-def build_input_frame(instances: list) -> pd.DataFrame:
-    """Build one clean, fully-populated row per flight, in request order."""
-    rows = [{field: clean_value(field, getattr(instance, field, None)) for field in DEFAULTS}
-            for instance in instances]
-    return pd.DataFrame(rows, columns=list(DEFAULTS))
+def build_input_frame(instances: list) -> tuple[pd.DataFrame, list[list[str]]]:
+    """Prepare model inputs and record which fields needed a default per flight."""
+    rows = []
+    imputations = []
+    for instance in instances:
+        row = {}
+        missing = []
+        for field, default in DEFAULTS.items():
+            value = clean_value(field, getattr(instance, field, None))
+            if value is None:
+                missing.append(field)
+                value = default
+            row[field] = value
+        rows.append(row)
+        imputations.append(missing)
+    return pd.DataFrame(rows, columns=list(DEFAULTS)), imputations
 
 
 def safe_label(label: object) -> str:
@@ -178,23 +209,30 @@ def safe_label(label: object) -> str:
     return text if text in VALID_LABELS else FALLBACK_LABEL
 
 
-def classify_frame(model: Pipeline, frame: pd.DataFrame) -> list[str]:
+def classify_frame(model: Pipeline, frame: pd.DataFrame) -> tuple[list[str], list[bool]]:
     """Predict the whole batch; if that fails, predict row by row with a fallback.
 
     Guarantees exactly one valid label per row, whatever the input.
     """
     try:
-        return [safe_label(label) for label in model.predict(frame)]
+        raw = model.predict(frame)
+        if len(raw) != len(frame):
+            raise ValueError('Prediction count differs from flight count')
+        return [safe_label(label) for label in raw], [str(label) not in VALID_LABELS for label in raw]
     except Exception:
         logger.exception('Batch prediction failed; falling back to per-row prediction')
     labels: list[str] = []
+    fallbacks = []
     for position in range(len(frame)):
         try:
-            labels.append(safe_label(model.predict(frame.iloc[[position]])[0]))
+            raw = model.predict(frame.iloc[[position]])[0]
+            labels.append(safe_label(raw))
+            fallbacks.append(str(raw) not in VALID_LABELS)
         except Exception:
             logger.exception('Row %d could not be scored; using fallback label', position)
             labels.append(FALLBACK_LABEL)
-    return labels
+            fallbacks.append(True)
+    return labels, fallbacks
 
 
 @app.get('/health')
@@ -209,21 +247,31 @@ def classify(request: ClassifyRequest) -> ClassifyResponse:
     """Classify a batch of flights. Never rejects: unscorable rows get a fallback label."""
     if not request.instances:
         return ClassifyResponse(classifications=[])
-    frame = build_input_frame(request.instances)
-    labels = classify_frame(app.state.model, frame)
+    journal = getattr(app.state, 'journal', None)
+    frame, imputations = build_input_frame(request.instances)
+    predictions, fallbacks = classify_frame(app.state.model, frame)
+    if journal:
+        try:
+            batch = prediction_batch(request.instances, predictions, fallbacks, imputations, app.state.model_version)
+            journal.append('prediction', request, batch)
+        except (sqlite3.Error, ValueError, TypeError):
+            storage_errors.inc()
+            logger.exception('Could not persist predictions for %s', request.request_id)
     logger.info('Classified %d flights (mode=%s, request_id=%s)',
-                len(labels), request.mode, request.request_id)
-    return ClassifyResponse(classifications=labels)
+                len(predictions), request.mode, request.request_id)
+    return ClassifyResponse(classifications=predictions)
 
 
 @app.post('/labels')
 def labels(request: LabelsRequest) -> dict:
-    """Receive the true outcomes after scoring and acknowledge with HTTP 200.
-
-    Live and sandbox traffic are told apart by `mode`, so sandbox labels do not
-    pollute live monitoring. Persisting and analysing them is left to the
-    monitoring layer.
-    """
+    """Acknowledge feedback once it is durable when monitoring is enabled."""
+    journal = getattr(app.state, 'journal', None)
+    if journal:
+        try:
+            journal.append('labels', request, request.model_dump(mode='json'))
+        except sqlite3.Error as exc:
+            logger.exception('Could not persist labels for %s', request.request_id)
+            raise HTTPException(status_code=503, detail='Label storage unavailable') from exc
     count = len(request.labels) if request.labels is not None else 0
     logger.info('Received %d labels (mode=%s, request_id=%s)', count, request.mode, request.request_id)
     return {'status': 'ok', 'received': count}
