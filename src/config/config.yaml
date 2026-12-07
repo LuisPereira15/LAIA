@@ -87,5 +87,5 @@ training:
   output_dir: artifacts/training
   refit_on_full_train_year: true
   refit_on_train_and_test: true
-  refit_full_sample_size: 1200000   # era 1500000
+  refit_full_sample_size: 1000000   # era 1500000
   minimum_improvement_over_dummy: 0.0

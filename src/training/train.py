@@ -361,6 +361,8 @@ def search_best_candidate(config: dict, train: pd.DataFrame, validation: pd.Data
                 print(f'Validation {primary}: {result[0][primary]:.4f}; converged={converged}', flush=True)
                 if converged and (best is None or result[0][primary] > best['validation_metrics'][primary]):
                     best = candidate
+                del pipeline
+                gc.collect()
     return best, candidate_results
 
 
@@ -446,10 +448,8 @@ def train_all_models(config: dict, commit_sha: str | None = None) -> dict:
                    if config['training']['refit_on_full_train_year'] else train)
     # Production refit covers train_year + test_year. The honest test metrics
     # still come from the refit_train model (below), not from this one.
-    refit_full_train = (sample_partition(df, config, 'refit_full',
-                                         config['training'].get('refit_full_sample_size'))
-                        if config['training'].get('refit_on_train_and_test', False)
-                        else None)
+    refit_full_enabled = config['training'].get('refit_on_train_and_test', False)
+    refit_full_train = None  # amostrado só depois do grid search, para libertar RAM
 
     del df  # free the full dataset; only the samples are needed from here on
 
@@ -492,9 +492,15 @@ def train_all_models(config: dict, commit_sha: str | None = None) -> dict:
         # 2. PRODUCTION model: if refit_on_train_and_test is enabled, refit on
         #    train_year + test_year with the same hyperparameters and serve
         #    that model. Otherwise reuse the test model.
-        if refit_full_train is not None:
-            # Free the test model's RAM before fitting the production one
+        if refit_full_enabled:
             del final_model
+            gc.collect()
+            # Reload e amostragem agora, para não ocupar RAM durante o grid
+            df_again = load_dataset(config)
+            refit_full_train = sample_partition(
+                df_again, config, 'refit_full',
+                config['training'].get('refit_full_sample_size'))
+            del df_again
             gc.collect()
             production_model = build_pipeline(
                 config, make_classifier(config['models'][best['model']]['type'], best['params']))
