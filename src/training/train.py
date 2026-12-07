@@ -12,6 +12,7 @@ import tempfile
 import time
 import uuid
 import warnings
+import gc
 
 import matplotlib
 matplotlib.use('Agg')
@@ -492,6 +493,9 @@ def train_all_models(config: dict, commit_sha: str | None = None) -> dict:
         #    train_year + test_year with the same hyperparameters and serve
         #    that model. Otherwise reuse the test model.
         if refit_full_train is not None:
+            # Free the test model's RAM before fitting the production one
+            del final_model
+            gc.collect()
             production_model = build_pipeline(
                 config, make_classifier(config['models'][best['model']]['type'], best['params']))
             if not fit_with_warnings(production_model, refit_full_train, config):
