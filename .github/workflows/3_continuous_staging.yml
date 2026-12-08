@@ -69,6 +69,7 @@ jobs:
             -e MLFLOW_TRACKING_URI="$MLFLOW_TRACKING_URI" \
             -e MLFLOW_MODEL_NAME="$MLFLOW_MODEL_NAME" \
             -e MODEL_ALIAS="staging" \
+            -e MONITOR_DB=/tmp/monitor.sqlite \
             -e API_MAX_INSTANCES="100000" \
             -e API_BATCH_SIZE="10000" \
             -e API_PORT="8000" \
@@ -107,6 +108,13 @@ jobs:
               tests/test_e2e.py \
               -v \
               -p no:cacheprovider
+
+      - name: Verify the two sandbox flights in the monitoring report
+        run: |
+          docker exec "$STAGING_CONTAINER" python -m src.monitoring.report --mode sandbox --round e2e \
+            | python3 -c 'import json,sys; r=json.load(sys.stdin); assert r["batch_status"] == {"matched":1}; g=next(iter(r["versions"].values()))["groups"]["all"]; assert g["matched"] == g["flights"] == 2'
+          docker exec "$STAGING_CONTAINER" python -m src.monitoring.report --mode sandbox --flight-day 2024-02-01 \
+            | python3 -c 'import json,sys; r=json.load(sys.stdin); g=next(iter(r["versions"].values()))["groups"]["all"]; assert g["matched"] == g["flights"] == 2'
 
       - name: Tag serving image as production
         run: |
