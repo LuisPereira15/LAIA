@@ -32,7 +32,9 @@ from sklearn.metrics import confusion_matrix
 from sklearn.model_selection import ParameterGrid
 from sklearn.pipeline import Pipeline
 
+from src.classification_metrics import metrics_from_confusion
 from src.preprocessing.pipeline import build_pipeline, feature_columns, base_feature_columns, to_bts_frame
+from src.monitoring.reference import build_reference
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
@@ -182,40 +184,6 @@ def sample_partition(df: pd.DataFrame, config: dict, partition: str, size: int |
         sample = rows.groupby(config['features']['target'], observed=True, group_keys=False).sample(
             frac=fraction, random_state=seed)
     return sample.sample(frac=1, random_state=seed).reset_index(drop=True)
-
-
-def metrics_from_confusion(cm: np.ndarray, classes: list[str]) -> tuple[dict[str, float], dict[str, dict]]:
-    """Compute global and per-class metrics from a confusion matrix.
-
-    Returns a flat metrics dict (for MLflow) and a classification report dict.
-    """
-    support = cm.sum(axis=1)       # true rows per class
-    predicted = cm.sum(axis=0)     # predicted columns per class
-    tp = cm.diagonal()
-    # Divide safely: a class never predicted / never present scores 0 instead of NaN.
-    precision = np.divide(tp, predicted, out=np.zeros(len(classes)), where=predicted != 0)
-    recall = np.divide(tp, support, out=np.zeros(len(classes)), where=support != 0)
-    f1 = np.divide(2 * precision * recall, precision + recall,
-                   out=np.zeros(len(classes)), where=precision + recall != 0)
-
-    total = int(support.sum())
-    if not total:
-        raise ValueError('Cannot evaluate an empty partition')
-    metrics = {
-        'accuracy': float(tp.sum() / total),
-        'balanced_accuracy': float(recall[support > 0].mean()),
-        'f1_macro': float(f1.mean()),
-        'f1_weighted': float(np.dot(f1, support) / total),
-        'precision_weighted': float(np.dot(precision, support) / total),
-        'recall_weighted': float(np.dot(recall, support) / total),
-    }
-    report = {}
-    for i, cls in enumerate(classes):
-        report[cls] = {'precision': float(precision[i]), 'recall': float(recall[i]),
-                       'f1-score': float(f1[i]), 'support': int(support[i])}
-        for metric, values in [('precision', precision), ('recall', recall), ('f1', f1)]:
-            metrics[f'{metric}_{cls}'] = float(values[i])
-    return metrics, report
 
 
 def evaluate(model: Pipeline, frame: pd.DataFrame, config: dict) -> EvaluationResult:
@@ -493,6 +461,8 @@ def train_all_models(config: dict, commit_sha: str | None = None) -> dict:
             raise RuntimeError('Final refit did not converge; model will not be registered')
         final_result = evaluate(final_model, test, config)
         log_evaluation(final_result, 'test', classes)
+        # Capture the reference while the evaluation model is still in memory.
+        reference = build_reference(final_model, train, test, config, final_result[0]['f1_macro'])
         final_dummy = clone(dummy).fit(refit_train[base_feature_columns(config)],
                                         refit_train[config['features']['target']])
         log_evaluation(evaluate(final_dummy, test, config), 'dummy_test', classes)
@@ -547,6 +517,9 @@ def train_all_models(config: dict, commit_sha: str | None = None) -> dict:
 
         # Register the version and tag it with the commit alias.
         version = mlflow.register_model(info.model_uri, config['mlflow']['model_name'])
+        reference.update(version=str(version.version), run_id=final_run_id, dataset_sha256=fingerprint,
+                         test_year=cfg['test_year'], model=config['mlflow']['model_name'])
+        mlflow.log_dict(reference, 'monitoring/reference.json')
         commit_alias = f'commit-{commit}'
         MlflowClient().set_registered_model_alias(config['mlflow']['model_name'], commit_alias, version.version)
         summary['registered_version'] = version.version
