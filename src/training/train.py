@@ -397,10 +397,11 @@ def log_and_verify_model(final_model: Pipeline, final_train: pd.DataFrame,
             pip_requirements=[f'{name}=={importlib.metadata.version(name)}'
                               for name in ['scikit-learn', 'pandas', 'numpy', 'cloudpickle']])
 
-    # Verify both consumers before the caller publishes any registry alias.
+    # Verify sklearn flavor and the unseen-category path, then free that copy
+    # before loading pyfunc. Holding all three (caller's final_model + sklearn
+    # loaded + pyfunc loaded) at once peaks RAM and triggers OOM on tight VMs.
     loaded = mlflow.sklearn.load_model(info.model_uri)
     np.testing.assert_array_equal(loaded.predict(example), expected)
-    np.testing.assert_array_equal(mlflow.pyfunc.load_model(info.model_uri).predict(example), expected)
 
     # Prove the model survives a previously unseen airport and airline.
     unseen = example.copy()
@@ -408,6 +409,13 @@ def log_and_verify_model(final_model: Pipeline, final_train: pd.DataFrame,
     unseen['OP_CARRIER_AIRLINE_ID'] = 999999.0
     if not np.isin(loaded.predict(unseen), classes).all():
         raise RuntimeError('Reloaded model returned invalid unknown-category predictions')
+    del loaded
+    gc.collect()
+
+    pyfunc_loaded = mlflow.pyfunc.load_model(info.model_uri)
+    np.testing.assert_array_equal(pyfunc_loaded.predict(example), expected)
+    del pyfunc_loaded
+    gc.collect()
     return info, example, expected
 
 
