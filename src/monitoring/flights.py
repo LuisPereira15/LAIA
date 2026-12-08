@@ -2,6 +2,7 @@
 import hashlib
 import json
 import math
+from datetime import date
 from src.monitoring.matching import flight_id
 
 def carrier_id(value):
@@ -32,11 +33,16 @@ def prediction_batch(instances, predictions, fallbacks, imputations, version):
     fingerprint = hashlib.sha256()
     for flight, label, fallback, missing in zip(instances, predictions, fallbacks, imputations, strict=True):
         raw = flight.model_dump(mode='json')
+        try:
+            flight_day = date.fromisoformat(raw['FL_DATE']).isoformat()
+        except (TypeError, ValueError, KeyError):
+            flight_day = None
         # Distinguish changed inputs even if they produce the same predictions.
         fingerprint.update(json.dumps(raw, sort_keys=True).encode() + b'\n')
         rows.append({
             **input_groups(flight.ORIGIN, flight.OP_CARRIER_AIRLINE_ID, flight.DISTANCE),
             'id': flight_id(raw.get('flight_id')),
+            'flight_day': flight_day,
             'carrier_code': raw.get('OP_UNIQUE_CARRIER'),
             'prediction': label,
             'fallback': fallback,
