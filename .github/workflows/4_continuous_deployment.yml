@@ -56,6 +56,10 @@ jobs:
         run: |
           docker pull $SERVING_IMAGE:production
 
+      - name: Check that the serving image includes the monitor
+        run: |
+          docker run --rm "$SERVING_IMAGE:production" python -m src.monitoring.report --help
+
       - name: Remove previous production container
         run: |
           docker rm -f "$PRODUCTION_CONTAINER" 2>/dev/null || true
@@ -66,6 +70,8 @@ jobs:
             --name "$PRODUCTION_CONTAINER" \
             --restart unless-stopped \
             -p 8080:8000 \
+            --mount source=laia-monitoring,target=/monitor \
+            -e MONITOR_DB=/monitor/events.sqlite \
             -e MLFLOW_TRACKING_URI="$MLFLOW_TRACKING_URI" \
             -e MLFLOW_MODEL_NAME="$MLFLOW_MODEL_NAME" \
             -e MODEL_ALIAS="production" \
@@ -94,3 +100,25 @@ jobs:
           echo "Production API did not become ready"
           docker logs "$PRODUCTION_CONTAINER"
           exit 1
+
+      - name: Start monitoring reports
+        env:
+          ORDERED_LABELS: ${{ vars.MONITOR_ORDERED_LABELS }}
+          GRACE_HOURS: ${{ vars.MONITOR_LABEL_GRACE_HOURS }}
+          TRIAL_LATE_ALERT: ${{ vars.MONITOR_TRIAL_LATE_ALERT }}
+        run: |
+          docker exec "$PRODUCTION_CONTAINER" test -s /monitor/events.sqlite
+          docker rm -f flight-monitor 2>/dev/null || true
+          docker run -d --name flight-monitor --restart unless-stopped \
+            --mount source=laia-monitoring,target=/monitor \
+            -e MONITOR_DB=/monitor/events.sqlite \
+            -e MONITOR_ORDERED_LABELS="${ORDERED_LABELS:-1}" \
+            -e MONITOR_LABEL_GRACE_HOURS="$GRACE_HOURS" \
+            -e MONITOR_TRIAL_LATE_ALERT="${TRIAL_LATE_ALERT:-0}" \
+            -e MLFLOW_TRACKING_URI="$MLFLOW_TRACKING_URI" \
+            -e MLFLOW_MODEL_NAME="$MLFLOW_MODEL_NAME" \
+            "$SERVING_IMAGE:production" python -m src.monitoring.report --watch
+
+      - name: Verify the monitor can see the shared journal
+        run: |
+          docker exec flight-monitor test -s /monitor/events.sqlite

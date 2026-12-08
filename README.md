@@ -621,39 +621,82 @@ O histórico de Git, Pull Requests, GitHub Actions, GHCR e MLflow fornece evidê
 
 ## 13. Endpoint de produção
 
-A API de produção é disponibilizada pela VM1 na porta `8000`.
+A API de produção é disponibilizada pela VM1 na porta `8080` do host e `8000` do container.
 
 Endpoints principais:
 
 ```text
 GET  /health
 POST /classify
+POST /labels
+GET  /metrics/
 ```
 
 O endpoint a fornecer para inferência é:
 
 ```text
-http://<VM1_IP>:8000/classify
+http://<VM1_IP>:8080/classify
 ```
 
 O endereço concreto depende da rede de deployment e deve ser registado no mecanismo de avaliação disponibilizado para o projeto.
 
+
+### Ensaio local de drift na distância
+
+Com acesso ao MLflow e ao CSV usado no treino, gerar a referência de distância da versão a avaliar. O comando verifica o hash do CSV e escreve um ficheiro separado da referência de desempenho.
+
+```bash
+docker compose run --rm -e MLFLOW_TRACKING_URI=http://10.17.0.238:5000 dev python -m src.monitoring.reference --version 15 --distance-only --csv src/data/processed/cleaned_flights_data.csv --output-dir artifacts/monitoring
+```
+
+Para uma base SQLite com previsões já registadas, substituir o caminho e a data pelos do ensaio.
+
+```bash
+docker compose run --rm dev python -m src.monitoring.daily_report --db caminho/para/events.sqlite --mode sandbox --flight-day 2024-02-01 --reference-dir artifacts/monitoring --trial-late-alert
+```
+
+O ensaio compara partidas previstas das 20h45 às 23h59 com a referência do mesmo horário. O relatório assinala drift se houver pelo menos 1 000 distâncias válidas e PSI superior a 0,03. A regra é experimental e funciona antes das labels.
+
 ---
 
-## 14. Próximos passos
+## 14. Monitorização das rondas
 
-O checkpoint atual cobre o baseline, versionamento com Git/MLflow, treino e serving containerizados, CI/CD e endpoint de inferência.
+A API guarda cada previsão e a versão do modelo no SQLite. O avaliador devolve os resultados reais em `/labels`, no mesmo modo e com o mesmo `request_id`. As labels seguem a ordem dos voos em `/classify`. Entregas repetidas são contabilizadas uma vez. Em `sandbox` as labels chegam logo após a previsão. Em `live` chegam mais tarde.
 
-Para a entrega final, o trabalho seguinte inclui principalmente:
+### Confirmação na VM1
 
-- monitorização da API e do sistema;
-- métricas de performance preditiva;
-- análise por subgrupos, incluindo companhias aéreas e aeroportos de origem;
-- deteção de drift das features e degradação de performance;
-- definição de alertas;
-- preparação para rondas de avaliação com dados futuros.
+Depois do deployment, `docker ps` deve mostrar `flight-api` e `flight-monitor`. Ambos usam o volume `laia-monitoring`, montado em `/monitor`.
 
-Como extensões opcionais podem ser considerados Continuous Training e versionamento de dados com DVC.
+```bash
+curl localhost:8080/health
+docker exec flight-api ls /monitor
+docker exec flight-monitor ls /monitor
+docker logs --tail 30 flight-api
+```
+
+Para validar com o avaliador, procura nos logs um pedido `sandbox` e a entrega de labels com o mesmo `request_id`. Usa a data prevista desses voos no comando seguinte.
+
+```bash
+docker exec flight-monitor python -m src.monitoring.report --mode sandbox --flight-day 2024-02-01
+```
+
+O monitor grava os relatórios diários em `/monitor/flight-days/<modo>/<data>.json`. A opção `--flight-day` usa a data do voo, `--day` usa a data UTC em que a API recebeu a previsão e `--round` seleciona um identificador de ronda explícito. Uma label tardia atualiza o desempenho da data e da versão da previsão original.
+
+### Métricas e alertas
+
+O relatório mostra cobertura de labels, matriz de confusão, F1 macro e recall dos atrasos graves, no total, por companhia e por aeroporto de origem. O endpoint `/metrics/` da API expõe contadores de pedidos, latência e erros de escrita.
+
+Cada novo treino guarda a referência em `monitoring/reference.json` no MLflow. As entradas vêm da amostra de treino. O desempenho vem do modelo de avaliação no teste histórico, antes de um eventual treino adicional para produção. Quando a referência de desempenho está ausente, o relatório mostra `missing_reference` e continua a calcular as métricas dos voos já avaliados.
+
+Para avaliar uma queda de desempenho, a regra inicial exige 200 voos com labels na janela e na referência, cobertura atual de pelo menos 90% e presença das três classes reais em ambas. O relatório assinala uma queda absoluta de F1 macro de pelo menos 0,05 no total ou 0,10 num grupo. Para acompanhar alterações nas distribuições de entradas, inclui também um ensaio de variação total por origem, companhia e intervalo de distância.
+
+Para ativar o ensaio de PSI de distância no monitor contínuo, definir `MONITOR_TRIAL_LATE_ALERT=1`. O monitor lê `distance-reference-<versão>.json` do volume partilhado ou usa a referência completa da versão quando esta inclui os intervalos do horário. Para instalar a referência da v15 depois de disponibilizar o ficheiro na VM1, usar:
+
+```bash
+docker cp distance-reference-15.json flight-monitor:/monitor/
+```
+
+Em staging, os testes HTTP enviam dois voos, repetem a entrega das labels e verificam a cobertura por ronda e data antes de promover a imagem. Em produção, usar uma ronda real de `sandbox` para confirmar este percurso.
 
 ---
 

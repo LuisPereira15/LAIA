@@ -9,5 +9,24 @@ services:
     env_file:
       - .env
     volumes:
+      - monitoring:/monitor
       - ./logs:/app/logs                      # Debug raw-request captures (off unless CAPTURE_RAW_REQUESTS=1)
     restart: unless-stopped
+    environment:
+      MONITOR_DB: /monitor/events.sqlite
+
+  monitor:
+    build:
+      context: ../..
+      dockerfile: infra/vm1-api/Dockerfile
+    command: python -m src.monitoring.report --watch
+    env_file: .env
+    environment:
+      MONITOR_DB: /monitor/events.sqlite
+    volumes:
+      - monitoring:/monitor
+    restart: unless-stopped
+
+volumes:
+  monitoring:
+    name: laia-monitoring
