@@ -10,6 +10,17 @@ from pathlib import Path
 from src.monitoring.matching import reconcile
 
 
+def event_digest(kind, body, payload):
+    if kind == 'prediction' and 'inputs_sha256' in body:
+        # The input hash covers the original distance and departure time.
+        # Keep the same identity as rows saved before these fields were added.
+        rows = [{key: value for key, value in row.items()
+                 if key not in ('distance_miles', 'departure_hhmm')}
+                for row in body['rows']]
+        payload = json.dumps({**body, 'rows': rows}, separators=(',', ':'), sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
 class Journal:
     """Store predictions and feedback separately so either may arrive first."""
 
@@ -34,7 +45,7 @@ class Journal:
     def append(self, kind, request, body):
         """Identical retries share a digest. Different deliveries are kept."""
         payload = json.dumps(body, separators=(',', ':'), sort_keys=True, ensure_ascii=False)
-        digest = hashlib.sha256(payload.encode()).hexdigest()
+        digest = event_digest(kind, body, payload)
         received = datetime.now(timezone.utc).isoformat()
         round_id = getattr(request, 'round_id', None)
         # Without a request ID we can track the event, but cannot pair it safely.
