@@ -1,0 +1,8 @@
+global:
+  scrape_interval: 30s
+
+scrape_configs:
+  - job_name: flight-api
+    metrics_path: /metrics/
+    static_configs:
+      - targets: ["flight-api-vm:8080"]

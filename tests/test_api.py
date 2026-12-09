@@ -322,3 +322,95 @@ def test_monitoring_follows_two_flights_across_restart(client, valid_instance, t
     assert result['groups']['origin/JFK']['severe_recall'] == 0
     assert result['groups']['origin/ATL']['severe_recall'] is None
     assert result['imputations'] == {'DISTANCE': 1}
+
+
+@pytest.fixture
+def monitoring_client(tmp_path, monkeypatch):
+    """Start the API with a temporary journal and a local model for HTTP tests."""
+    from dataclasses import replace
+    from unittest.mock import Mock
+
+    from src.api import main
+
+    monkeypatch.setattr(main, 'settings', replace(settings, monitor_db=str(tmp_path / 'events.sqlite')))
+    registry = Mock()
+    registry.get_model_version_by_alias.return_value.version = '7'
+    monkeypatch.setattr(main, 'MlflowClient', lambda: registry)
+    monkeypatch.setattr(main.mlflow, 'set_tracking_uri', lambda _: None)
+    monkeypatch.setattr(main.mlflow.sklearn, 'load_model', lambda _: FakeModel())
+    monkeypatch.setattr(app.state, 'journal', None, raising=False)
+    with TestClient(app) as client:
+        yield client
+
+
+def test_daily_reports_on_metrics(monitoring_client, valid_instance, tmp_path):
+    from contextlib import closing
+    from prometheus_client.parser import text_string_to_metric_families
+    from src.monitoring.drift import distance_baseline
+    from src.monitoring.json_io import write_json
+    from src.monitoring.report import daily_snapshot
+
+    client = monitoring_client
+    day = valid_instance['FL_DATE']
+    flights = [
+        valid_instance | {'ORIGIN': origin, 'CRS_DEP_TIME': 2100} for origin in ('ATL', 'JFK', 'ORD')
+    ]
+    batch = {'request_id': 'same-id', 'instances': flights * 334}  # 1002 late departures
+    write_json(tmp_path / 'distance-reference-7.json', {
+        'version': '7', 'late_distance_baseline': distance_baseline([100, 2000]),
+    })
+
+    def refresh(mode, flight_day):
+        with closing(app.state.journal.connect()) as db:
+            report = daily_snapshot(db, mode, flight_day, ordered=True, directory=tmp_path, trial_late_alert=True)
+        write_json(tmp_path / 'flight-days' / mode / f'{flight_day}.json', report)
+
+    def scrape():
+        response = client.get('/metrics/')
+        assert response.status_code == 200
+        assert 'flight_api_request_seconds' in response.text
+        return [s for metric in text_string_to_metric_families(response.text) for s in metric.samples]
+
+    def value(samples, name, mode, window='latest', **labels):
+        expected = dict(mode=mode, window=window, version='7', **labels)
+        for sample in samples:
+            if sample.name == 'flight_monitor_' + name and sample.labels == expected:
+                return sample.value
+        return None
+
+    assert value(scrape(), 'label_coverage_ratio', 'live', group='all') is None
+    for mode in ('sandbox', 'live'):
+        assert client.post('/classify', json={**batch, 'mode': mode}).is_success
+    labels = {'request_id': 'same-id', 'labels': ['on_time', 'moderate_delay', 'severe_delay'] * 334}
+    assert client.post('/labels', json={**labels, 'mode': 'sandbox'}).is_success
+    for mode in ('sandbox', 'live'):
+        refresh(mode, day)
+    samples = scrape()
+    assert value(samples, 'label_coverage_ratio', 'sandbox', group='all') == 1
+    assert value(samples, 'f1_macro', 'sandbox', group='all') == 1
+    assert value(samples, 'severe_recall_ratio', 'sandbox', group='origin/ORD') == 1
+    assert value(samples, 'label_coverage_ratio', 'live', group='all') == 0
+    assert value(samples, 'f1_macro', 'live', group='all') is None
+    assert value(samples, 'severe_recall_ratio', 'live', group='all') is None
+    assert value(samples, 'distance_psi', 'live') > 0
+    assert value(samples, 'alert_state', 'live', kind='distance_drift', group='all', state='alert') == 1
+    assert value(samples, 'alert_state', 'live', kind='performance_drop', group='all', state='missing_reference') == 1
+    assert value(samples, 'input_drift_alert', 'live', feature='origin') == 0
+    print('Mesmo request_id: sandbox tem cobertura 100% e F1 1. Em live a cobertura é 0% e o alerta de PSI já está ativo.')
+
+    tomorrow = '2025-05-16'
+    assert client.post('/classify', json={'mode': 'live', 'request_id': 'next',
+                       'instances': [valid_instance | {'FL_DATE': tomorrow}]}).is_success
+    refresh('live', tomorrow)
+    late_labels = {'request_id': 'same-id', 'mode': 'live', 'labels': ['severe_delay'] * len(batch['instances'])}
+    assert client.post('/labels', json=late_labels).is_success
+    refresh('live', day)
+    samples = scrape()
+    assert value(samples, 'label_coverage_ratio', 'live', 'previous', group='all') == 1
+    assert value(samples, 'severe_recall_ratio', 'live', 'previous', group='origin/ATL') == 0
+    assert value(samples, 'severe_recall_ratio', 'live', 'previous', group='carrier/19805') == pytest.approx(1/3)
+    assert value(samples, 'label_coverage_ratio', 'live', group='all') == 0
+    assert value(samples, 'alert_state', 'live', kind='distance_drift', group='all', state='insufficient_data') == 1
+    assert value(samples, 'alert_state', 'live', kind='distance_drift', group='all', state='alert') is None
+    assert value(samples, 'f1_macro', 'sandbox', group='all') == 1
+    print('As labels live chegaram no dia seguinte: a cobertura de ontem passou a 100% e a de hoje continua a 0%.')
