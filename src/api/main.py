@@ -34,8 +34,9 @@ from sklearn.pipeline import Pipeline
 from src.api.schemas import ClassifyRequest, ClassifyResponse, LabelsRequest
 from src.api.settings import settings
 from src.monitoring.flights import prediction_batch
+from src.monitoring.prometheus import DailyReportCollector
 from src.monitoring.store import Journal
-from prometheus_client import Counter, Histogram, make_asgi_app
+from prometheus_client import REGISTRY, Counter, Histogram, make_asgi_app
 from time import perf_counter
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(name)s: %(message)s')
@@ -106,7 +107,15 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     path = settings.monitor_db
     app.state.journal = Journal(path) if path else None
     logger.info('Model loaded: %s version %s', settings.model_name, version)
-    yield
+    if path:
+        collector = DailyReportCollector(Path(path).parent / 'flight-days')
+        REGISTRY.register(collector)
+        try:
+            yield
+        finally:
+            REGISTRY.unregister(collector)
+    else:
+        yield
 
 
 app = FastAPI(title='Flight Delay Severity API', version='2.0.0', lifespan=lifespan)
