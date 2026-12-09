@@ -4,6 +4,10 @@ on:
   push:
     branches:
       - main
+    # Workflow-only changes can be tested in the PR and resumed from staging.
+    paths-ignore:
+      - '.github/workflows/**'
+      - '.github/scripts/**'
 
   pull_request:
     branches:

@@ -109,25 +109,7 @@ jobs:
             $SERVING_IMAGE:$COMMIT_SHA
 
       - name: Wait for API
-        run: |
-          echo "Waiting for API..."
-
-          for i in $(seq 1 30); do
-            if curl --fail --silent \
-              http://localhost:8000/health > /dev/null; then
-
-              echo "API is ready"
-              curl http://localhost:8000/health
-              exit 0
-            fi
-
-            echo "Attempt $i/30 - API not ready yet"
-            sleep 2
-          done
-
-          echo "API did not become ready"
-          docker logs "$SERVING_CONTAINER"
-          exit 1
+        run: bash .github/scripts/wait-for-api.sh http://localhost:8000/health "$SERVING_CONTAINER"
 
       - name: Run end-to-end tests
         run: |
