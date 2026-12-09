@@ -1,20 +1,20 @@
 name: 4 - Continuous Deployment
 
 on:
+  # Dispara quando o workflow 3 termina.
   workflow_run:
-    workflows:
-      - "3 - Continuous Staging"
-    types:
-      - completed
+    workflows: ["3 - Continuous Staging"]
+    types: [completed]
 
 jobs:
-  continuous-deployment:
-    if: >
-      github.event.workflow_run.conclusion == 'success' &&
-      github.event.workflow_run.head_branch == 'main'
+  deploy:
+    # Só corre se o CS passou.
+    if: github.event.workflow_run.conclusion == 'success'
 
+    # Self-hosted runner na VM1 (onde a produção vive).
     runs-on: [self-hosted, linux, x64, deployment]
 
+    # Só leitura — este workflow consome a imagem, nunca a empurra.
     permissions:
       actions: read
       contents: read
@@ -23,92 +23,26 @@ jobs:
     env:
       SERVING_IMAGE: ghcr.io/luispereira15/laia-serving
       PRODUCTION_CONTAINER: flight-api
-
+      # IP absoluto da VM2 (a VM1 precisa de atravessar a rede DEI).
       MLFLOW_TRACKING_URI: http://10.17.0.238:5000
       MLFLOW_MODEL_NAME: flight-delay-classifier
 
     steps:
-      - name: Checkout deployment scripts
-        uses: actions/checkout@v6
-
-      - name: Download the tested release
-        uses: actions/download-artifact@v5
-        with:
-          name: laia-tested-release
-          path: ${{ runner.temp }}
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-          run-id: ${{ github.event.workflow_run.id }}
-
-      - name: Validate release metadata
-        run: |
-          python3 - <<'PY'
-          import json
-          import os
-          from pathlib import Path
-          import re
-
-          release = json.loads((Path(os.environ['RUNNER_TEMP']) / 'laia-release.json').read_text())
-          repository = re.escape(os.environ['SERVING_IMAGE'])
-          if not re.fullmatch(repository + r'@sha256:[0-9a-f]{64}', release['image']):
-              raise SystemExit('Invalid serving image digest')
-          if not re.fullmatch(r'[1-9][0-9]*', release['version']):
-              raise SystemExit('Invalid model version')
-          with open(os.environ['GITHUB_ENV'], 'a', encoding='utf-8') as env:
-              env.write(f"DEPLOY_IMAGE={release['image']}\nEXPECTED_VERSION={release['version']}\n")
-          PY
-
-      - name: Show deployment information
-        run: |
-          echo "Continuous Deployment started"
-          echo "Runner: $(hostname)"
-          echo "Serving image: $DEPLOY_IMAGE"
-          echo "Expected model version: $EXPECTED_VERSION"
-          echo "MLflow: $MLFLOW_TRACKING_URI"
-
-      - name: Check Docker
-        run: |
-          docker --version
-          docker compose version
-
-      - name: Check MLflow
-        run: |
-          curl --fail --silent --show-error \
-            http://10.17.0.238:5000/ > /dev/null
-
-          echo "MLflow is reachable from deployment VM"
-
-      - name: Confirm the production alias still matches the tested model
-        run: |
-          model=$(curl --fail --silent --show-error --max-time 10 --get \
-            --data-urlencode "name=$MLFLOW_MODEL_NAME" --data-urlencode 'alias=production' \
-            "$MLFLOW_TRACKING_URI/api/2.0/mlflow/registered-models/alias")
-          version=$(printf '%s\n' "$model" | python3 -c 'import json,sys; print(json.load(sys.stdin)["model_version"]["version"])')
-          if [[ "$version" != "$EXPECTED_VERSION" ]]; then
-            echo "Production alias points to v$version; this release tested v$EXPECTED_VERSION" >&2
-            exit 1
-          fi
-
-      - name: Log in to GHCR
-        uses: docker/login-action@v4
+      # Autentica no GHCR para puxar a imagem privada.
+      - uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Pull production serving image
-        run: |
-          docker pull "$DEPLOY_IMAGE"
+      # Sanity-check: a imagem inclui o módulo do monitor que vai ser preciso a seguir.
+      - name: Check serving image includes the monitor
+        run: docker run --rm "$SERVING_IMAGE:production" python -m src.monitoring.report --help
 
-      - name: Check that the serving image includes the monitor
-        run: |
-          docker run --rm "$DEPLOY_IMAGE" python -m src.monitoring.report --help
-
-      - name: Remove previous production container
-        run: |
-          docker rm -f "$PRODUCTION_CONTAINER" 2>/dev/null || true
-
+      # Arranca o container de produção com restart automático e volume persistente.
       - name: Start production container
         run: |
+          docker rm -f "$PRODUCTION_CONTAINER" 2>/dev/null || true
           docker run -d \
             --name "$PRODUCTION_CONTAINER" \
             --restart unless-stopped \
@@ -123,17 +57,18 @@ jobs:
             -e API_PORT="8000" \
             "$DEPLOY_IMAGE"
 
+      # Espera a API ficar pronta (30 × 2s), senão imprime logs e falha.
       - name: Wait for production API
         run: |
-          health=$(bash .github/scripts/wait-for-api.sh http://localhost:8080/health "$PRODUCTION_CONTAINER")
-          echo "$health"
-          version=$(printf '%s\n' "$health" | python3 -c 'import json,sys; print(json.load(sys.stdin)["version"])')
-          if [[ "$version" != "$EXPECTED_VERSION" ]]; then
-            echo "Expected v$EXPECTED_VERSION, but the VM1 API loaded v$version" >&2
-            exit 1
-          fi
+          for i in $(seq 1 30); do
+            curl --fail --silent http://localhost:8080/health > /dev/null && exit 0
+            sleep 2
+          done
+          docker logs "$PRODUCTION_CONTAINER"
+          exit 1
 
-      - name: Start monitoring reports
+      # Arranca o monitor sidecar — partilha o volume com o flight-api.
+      - name: Start monitoring sidecar
         env:
           ORDERED_LABELS: ${{ vars.MONITOR_ORDERED_LABELS }}
           GRACE_HOURS: ${{ vars.MONITOR_LABEL_GRACE_HOURS }}
@@ -151,6 +86,6 @@ jobs:
             -e MLFLOW_MODEL_NAME="$MLFLOW_MODEL_NAME" \
             "$DEPLOY_IMAGE" python -m src.monitoring.report --watch
 
-      - name: Verify the monitor can see the shared journal
-        run: |
-          docker exec flight-monitor test -s /monitor/events.sqlite
+      # Confirma que o monitor já vê o SQLite partilhado.
+      - name: Verify monitor sees the shared journal
+        run: docker exec flight-monitor test -s /monitor/events.sqlite

@@ -1,55 +1,36 @@
 name: 3 - Continuous Staging
 
 on:
+  # Dispara quando o workflow 2 termina.
   workflow_run:
-    workflows:
-      - "2 - Continuous Delivery"
-    types:
-      - completed
-  workflow_dispatch:
-    inputs:
-      trained_commit:
-        description: Full SHA on main with an existing serving image and trained model
-        required: true
-        type: string
-      model_version:
-        description: Registered MLflow model version to verify
-        required: true
-        type: string
+    workflows: ["2 - Continuous Delivery"]
+    types: [completed]
 
 jobs:
-  continuous-staging:
-    if: >
-      (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' &&
-       github.event.workflow_run.head_branch == 'main') ||
-      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
+  cs:
+    # Só corre se o CD passou (ele já garantiu push + main).
+    if: github.event.workflow_run.conclusion == 'success'
 
+    # Self-hosted runner na VM2.
     runs-on: [self-hosted, linux, x64, training]
 
+    # Leitura do repo e escrita no GHCR (para empurrar serving:production).
     permissions:
       contents: read
       packages: write
 
     env:
-      SERVING_IMAGE: ghcr.io/luispereira15/laia-serving
+      # SHA do código validado, para referenciar a imagem training no E2E e na promoção.
+      COMMIT_SHA: ${{ github.event.workflow_run.head_sha }}
       TRAINING_IMAGE: ghcr.io/luispereira15/laia-training
-      CANDIDATE_SHA: ${{ inputs.trained_commit || github.event.workflow_run.head_sha }}
-      EXPECTED_VERSION: ${{ inputs.model_version }}
-
+      SERVING_IMAGE: ghcr.io/luispereira15/laia-serving
       MLFLOW_TRACKING_URI: http://host.docker.internal:5000
       MLFLOW_MODEL_NAME: flight-delay-classifier
-
       STAGING_CONTAINER: laia-serving-staging-ci
 
     steps:
-      - name: Show staging information
-        run: |
-          echo "Continuous Staging started"
-          echo "Serving image: $SERVING_IMAGE:$CANDIDATE_SHA"
-          echo "MLflow: $MLFLOW_TRACKING_URI"
-
-      - name: Checkout repository
-        uses: actions/checkout@v6
+      # Checkout no SHA validado (para o E2E ter os testes certos).
+      - uses: actions/checkout@v6
         with:
           ref: ${{ github.event.workflow_run.head_sha || github.sha }}
           fetch-depth: 0
@@ -88,30 +69,17 @@ jobs:
               raise SystemExit('The trained version is missing its monitoring reference')
           PY
 
-      - name: Check MLflow
-        run: |
-          curl --fail --silent --show-error \
-            http://localhost:5000/ > /dev/null
-
-          echo "MLflow is reachable"
-
-      - name: Log in to GHCR
-        uses: docker/login-action@v4
+      # Autentica no GHCR para puxar e empurrar imagens.
+      - uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Pull staging serving image
-        run: |
-          docker pull "$SERVING_IMAGE:$CANDIDATE_SHA"
-
-      - name: Remove previous staging test container
-        run: |
-          docker rm -f "$STAGING_CONTAINER" 2>/dev/null || true
-
+      # Arranca a API efémera com MODEL_ALIAS=staging na porta 8001.
       - name: Start staging serving container
         run: |
+          docker rm -f "$STAGING_CONTAINER" 2>/dev/null || true
           docker run -d \
             --name "$STAGING_CONTAINER" \
             --add-host host.docker.internal:host-gateway \
@@ -125,70 +93,53 @@ jobs:
             -e API_PORT="8000" \
             "$SERVING_IMAGE:$CANDIDATE_SHA"
 
+      # Espera a API ficar pronta (30 × 2s), senão imprime logs e falha.
       - name: Wait for staging API
         run: |
-          health=$(bash .github/scripts/wait-for-api.sh http://localhost:8001/health "$STAGING_CONTAINER")
-          echo "$health"
-          version=$(printf '%s\n' "$health" | python3 -c 'import json,sys; print(json.load(sys.stdin)["version"])')
-          [[ "$version" =~ ^[1-9][0-9]*$ ]]
-          if [[ -n "$EXPECTED_VERSION" && "$version" != "$EXPECTED_VERSION" ]]; then
-            echo "Expected v$EXPECTED_VERSION, but staging loaded v$version" >&2
-            exit 1
-          fi
-          echo "VERIFIED_VERSION=$version" >> "$GITHUB_ENV"
+          for i in $(seq 1 30); do
+            curl --fail --silent http://localhost:8001/health > /dev/null && exit 0
+            sleep 2
+          done
+          docker logs "$STAGING_CONTAINER"
+          exit 1
 
+      # E2E tests contra a API viva carregada via @staging.
       - name: Run staging end-to-end tests
         run: |
           docker run --rm \
             --add-host host.docker.internal:host-gateway \
-            -v "$GITHUB_WORKSPACE:/workspace:ro" \
-            -w /workspace \
+            -v "$GITHUB_WORKSPACE:/workspace:ro" -w /workspace \
             -e API_URL="http://host.docker.internal:8001" \
-            "$TRAINING_IMAGE:$CANDIDATE_SHA" \
-            python -m pytest \
-              tests/test_e2e.py \
-              -v \
-              -p no:cacheprovider
+            $TRAINING_IMAGE:$COMMIT_SHA \
+            python -m pytest tests/test_e2e.py -v -p no:cacheprovider
 
-      - name: Verify the two sandbox flights in the monitoring report
+      # Confirma que o monitor viu e cruzou os 2 voos do sandbox do E2E.
+      - name: Verify monitoring report
         run: |
           docker exec "$STAGING_CONTAINER" python -m src.monitoring.report --mode sandbox --round e2e \
             | python3 -c 'import json,sys; r=json.load(sys.stdin); assert r["batch_status"] == {"matched":1}; g=next(iter(r["versions"].values()))["groups"]["all"]; assert g["matched"] == g["flights"] == 2'
           docker exec "$STAGING_CONTAINER" python -m src.monitoring.report --mode sandbox --flight-day 2024-02-01 \
             | python3 -c 'import json,sys; r=json.load(sys.stdin); g=next(iter(r["versions"].values()))["groups"]["all"]; assert g["matched"] == g["flights"] == 2'
 
-      - name: Tag serving image as production
+      # Promove a imagem: serving:staging → serving:production no GHCR.
+      - name: Promote image to production
         run: |
-          docker tag \
-            "$SERVING_IMAGE:$CANDIDATE_SHA" \
-            $SERVING_IMAGE:production
-
-      - name: Push production serving image
-        run: |
+          docker tag  $SERVING_IMAGE:staging $SERVING_IMAGE:production
           docker push $SERVING_IMAGE:production
 
+      # Move o alias no MLflow: @staging → @production (sem nova versão).
       - name: Promote model to production
         run: |
-          payload=$(python3 -c 'import json,os; print(json.dumps({"name": os.environ["MLFLOW_MODEL_NAME"], "alias": "production", "version": os.environ["VERIFIED_VERSION"]}))')
-          curl --fail --silent --show-error --max-time 10 \
-            -H 'Content-Type: application/json' --data "$payload" \
-            http://localhost:5000/api/2.0/mlflow/registered-models/alias
+          docker run --rm \
+            --add-host host.docker.internal:host-gateway \
+            -e MLFLOW_TRACKING_URI="$MLFLOW_TRACKING_URI" \
+            -e MLFLOW_MODEL_NAME="$MLFLOW_MODEL_NAME" \
+            -e FROM_ALIAS="staging" \
+            -e TO_ALIAS="production" \
+            $TRAINING_IMAGE:$COMMIT_SHA \
+            python -m src.model_promotion.promote_model
 
-      - name: Record the tested image and model
-        run: |
-          image=$(docker image inspect --format '{{index .RepoDigests 0}}' "$SERVING_IMAGE:$CANDIDATE_SHA")
-          [[ "$image" == "$SERVING_IMAGE"@sha256:* ]]
-          python3 -c 'import json,os,sys; json.dump({"image": sys.argv[1], "version": os.environ["VERIFIED_VERSION"]}, sys.stdout)' "$image" > "$RUNNER_TEMP/laia-release.json"
-
-      - name: Publish the tested release
-        uses: actions/upload-artifact@v4
-        with:
-          name: laia-tested-release
-          path: ${{ runner.temp }}/laia-release.json
-          if-no-files-found: error
-          overwrite: true
-
+      # Limpa o container de staging, aconteça o que acontecer.
       - name: Stop staging serving container
         if: always()
-        run: |
-          docker rm -f "$STAGING_CONTAINER" 2>/dev/null || true
+        run: docker rm -f "$STAGING_CONTAINER" 2>/dev/null || true

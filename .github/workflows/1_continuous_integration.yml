@@ -2,114 +2,66 @@ name: 1 - Continuous Integration
 
 on:
   push:
-    branches:
-      - main
-    # Workflow-only changes can be tested in the PR and resumed from staging.
+    branches: [main]
+    # Mudanças só em workflows/scripts são validadas no PR e retomadas
+    # a partir de staging — evita re-treino desnecessário num push a main.
     paths-ignore:
       - '.github/workflows/**'
       - '.github/scripts/**'
-
   pull_request:
-    branches:
-      - main
-
+    branches: [main]
   workflow_dispatch:
 
 jobs:
-  test-unit:
+  ci:
+    # Não corre PRs vindos de forks externos (evita que código de fora
+    # execute no nosso self-hosted runner).
     if: >
-      github.event_name == 'push' ||
-      github.event_name == 'workflow_dispatch' ||
+      github.event_name != 'pull_request' ||
       github.event.pull_request.head.repo.full_name == github.repository
 
+    # Self-hosted runner na VM2 (tem Docker, MLflow e espaço em disco).
     runs-on: [self-hosted, linux, x64, training]
 
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v6
-
-      - name: Show runner information
-        run: |
-          echo "Runner is working"
-          echo "Hostname: $(hostname)"
-          echo "Architecture: $(uname -m)"
-          echo "Current directory: $(pwd)"
-
-      - name: Check Docker
-        run: |
-          docker --version
-          docker compose version
-
-      - name: Run unit tests
-        run: |
-          docker compose run --rm \
-            --user "$(id -u):$(id -g)" \
-            dev python -m pytest \
-              tests/test_train.py \
-              tests/test_api.py \
-              tests/test_monitoring*.py \
-              -v \
-              -p no:cacheprovider
-
-  build-images:
-    needs: test-unit
-
-    runs-on: [self-hosted, linux, x64, training]
-
+    # Permissões mínimas — leitura do repo e escrita no GHCR (packages).
     permissions:
       contents: read
       packages: write
 
     env:
+      # SHA do código testado: em PR usa o head do branch, em push usa o commit.
       COMMIT_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-      REGISTRY: ghcr.io
       TRAINING_IMAGE: ghcr.io/luispereira15/laia-training
       SERVING_IMAGE: ghcr.io/luispereira15/laia-serving
 
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v6
+      # Baixa o código do commit que disparou o workflow.
+      - uses: actions/checkout@v6
 
-      - name: Show image tag
+      # Corre os unit tests dentro do mesmo container usado em dev (reprodutibilidade).
+      - name: Run unit tests
         run: |
-          echo "Building Docker images for commit: $COMMIT_SHA"
+          docker compose run --rm --user "$(id -u):$(id -g)" \
+            dev python -m pytest \
+              tests/test_train.py tests/test_api.py tests/test_monitoring*.py \
+              -v -p no:cacheprovider
 
-      - name: Build training image
+      # Constrói as duas imagens (training + serving) com a tag do commit SHA.
+      - name: Build images
         run: |
-          docker build \
-            -f infra/training/Dockerfile \
-            --label "org.opencontainers.image.source=https://github.com/LuisPereira15/LAIA" \
-            -t $TRAINING_IMAGE:$COMMIT_SHA \
-            .
+          docker build -f infra/training/Dockerfile -t $TRAINING_IMAGE:$COMMIT_SHA .
+          docker build -f infra/vm1-api/Dockerfile  -t $SERVING_IMAGE:$COMMIT_SHA  .
 
-      - name: Build serving image
-        run: |
-          docker build \
-            -f infra/vm1-api/Dockerfile \
-            --label "org.opencontainers.image.source=https://github.com/LuisPereira15/LAIA" \
-            -t $SERVING_IMAGE:$COMMIT_SHA \
-            .
-
-      - name: Show built images
-        run: |
-          docker image inspect $TRAINING_IMAGE:$COMMIT_SHA > /dev/null
-          docker image inspect $SERVING_IMAGE:$COMMIT_SHA > /dev/null
-
-          echo "Training image built successfully:"
-          docker image ls $TRAINING_IMAGE:$COMMIT_SHA
-
-          echo "Serving image built successfully:"
-          docker image ls $SERVING_IMAGE:$COMMIT_SHA
-
-      - name: Log in to GHCR
+      # Login + push só em push para main (PRs não publicam).
+      - uses: docker/login-action@v4
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        uses: docker/login-action@v4
         with:
-          registry: ${{ env.REGISTRY }}
+          registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Push images to GHCR
+      # Publica as imagens no GHCR — ficam disponíveis para o workflow 2 (CD).
+      - name: Push images
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: |
           docker push $TRAINING_IMAGE:$COMMIT_SHA
