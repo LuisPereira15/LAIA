@@ -1,81 +1,51 @@
 name: 2 - Continuous Delivery
 
 on:
+  # Dispara quando o workflow 1 termina.
   workflow_run:
-    workflows:
-      - "1 - Continuous Integration"
-    types:
-      - completed
+    workflows: ["1 - Continuous Integration"]
+    types: [completed]
 
 jobs:
-  continuous-delivery:
+  cd:
+    # Só corre se o CI passou, foi push, e foi para main.
     if: >
       github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.event == 'push' &&
       github.event.workflow_run.head_branch == 'main'
 
+    # Self-hosted runner na VM2 (onde está o MLflow e o dataset).
     runs-on: [self-hosted, linux, x64, training]
 
+    # Leitura do repo e escrita no GHCR (para empurrar serving:staging).
     permissions:
       contents: read
       packages: write
 
     env:
+      # SHA do código que o CI validou — vem do evento anterior.
       COMMIT_SHA: ${{ github.event.workflow_run.head_sha }}
-
       TRAINING_IMAGE: ghcr.io/luispereira15/laia-training
       SERVING_IMAGE: ghcr.io/luispereira15/laia-serving
-
       DATASET_PATH: /home/admin/laia-data/cleaned_flights_data.csv
-
       MLFLOW_TRACKING_URI: http://host.docker.internal:5000
       MLFLOW_MODEL_NAME: flight-delay-classifier
-
       SERVING_CONTAINER: laia-serving-cd
 
     steps:
-      - name: Show delivery information
-        run: |
-          echo "Continuous Delivery started"
-          echo "Commit SHA: $COMMIT_SHA"
-          echo "Training image: $TRAINING_IMAGE:$COMMIT_SHA"
-          echo "Serving image: $SERVING_IMAGE:$COMMIT_SHA"
-          echo "Dataset: $DATASET_PATH"
-          echo "MLflow: $MLFLOW_TRACKING_URI"
-
-      - name: Checkout repository
-        uses: actions/checkout@v6
+      # Checkout no SHA exato que o CI validou (não HEAD de main).
+      - uses: actions/checkout@v6
         with:
           ref: ${{ github.event.workflow_run.head_sha }}
 
-      - name: Check dataset
-        run: |
-          if [ ! -f "$DATASET_PATH" ]; then
-            echo "Dataset not found at $DATASET_PATH"
-            exit 1
-          fi
-
-          echo "Dataset found:"
-          ls -lh "$DATASET_PATH"
-
-      - name: Check MLflow
-        run: |
-          curl --fail --silent --show-error \
-            http://localhost:5000/ > /dev/null
-
-          echo "MLflow is reachable"
-
-      - name: Log in to GHCR
-        uses: docker/login-action@v4
+      # Autentica no GHCR para puxar as imagens privadas.
+      - uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Pull training image
-        run: |
-          docker pull $TRAINING_IMAGE:$COMMIT_SHA
-
+      # Treina o modelo e regista-o no MLflow com alias commit-<SHA>.
       - name: Train model
         run: |
           docker run --rm \
@@ -86,16 +56,10 @@ jobs:
             -e MLFLOW_TRACKING_URI="$MLFLOW_TRACKING_URI" \
             $TRAINING_IMAGE:$COMMIT_SHA
 
-      - name: Pull serving image
-        run: |
-          docker pull $SERVING_IMAGE:$COMMIT_SHA
-
-      - name: Remove previous test serving container
-        run: |
-          docker rm -f "$SERVING_CONTAINER" 2>/dev/null || true
-
+      # Arranca a API com o modelo acabado de treinar.
       - name: Start serving container
         run: |
+          docker rm -f "$SERVING_CONTAINER" 2>/dev/null || true
           docker run -d \
             --name "$SERVING_CONTAINER" \
             --add-host host.docker.internal:host-gateway \
@@ -108,50 +72,33 @@ jobs:
             -e API_PORT="8000" \
             $SERVING_IMAGE:$COMMIT_SHA
 
+      # Espera a API ficar pronta (30 × 2s), senão imprime logs e falha.
       - name: Wait for API
         run: |
-          echo "Waiting for API..."
-
           for i in $(seq 1 30); do
-            if curl --fail --silent \
-              http://localhost:8000/health > /dev/null; then
-
-              echo "API is ready"
-              curl http://localhost:8000/health
-              exit 0
-            fi
-
-            echo "Attempt $i/30 - API not ready yet"
+            curl --fail --silent http://localhost:8000/health > /dev/null && exit 0
             sleep 2
           done
-
-          echo "API did not become ready"
           docker logs "$SERVING_CONTAINER"
           exit 1
 
+      # End-to-end tests contra a API viva — gate para a promoção.
       - name: Run end-to-end tests
         run: |
           docker run --rm \
             --add-host host.docker.internal:host-gateway \
-            -v "$GITHUB_WORKSPACE:/workspace:ro" \
-            -w /workspace \
+            -v "$GITHUB_WORKSPACE:/workspace:ro" -w /workspace \
             -e API_URL="http://host.docker.internal:8000" \
             $TRAINING_IMAGE:$COMMIT_SHA \
-            python -m pytest \
-              tests/test_e2e.py \
-              -v \
-              -p no:cacheprovider
+            python -m pytest tests/test_e2e.py -v -p no:cacheprovider
 
-      - name: Tag serving image as staging
+      # Promove a imagem: serving:<SHA> → serving:staging no GHCR.
+      - name: Promote image to staging
         run: |
-          docker tag \
-            $SERVING_IMAGE:$COMMIT_SHA \
-            $SERVING_IMAGE:staging
-
-      - name: Push staging serving image
-        run: |
+          docker tag  $SERVING_IMAGE:$COMMIT_SHA $SERVING_IMAGE:staging
           docker push $SERVING_IMAGE:staging
 
+      # Move o alias no MLflow: commit-<SHA> → @staging (sem nova versão).
       - name: Promote model to staging
         run: |
           docker run --rm \
@@ -163,7 +110,7 @@ jobs:
             $TRAINING_IMAGE:$COMMIT_SHA \
             python -m src.model_promotion.promote_model
 
+      # Limpa o container de teste, aconteça o que acontecer.
       - name: Stop serving container
         if: always()
-        run: |
-          docker rm -f "$SERVING_CONTAINER" 2>/dev/null || true
+        run: docker rm -f "$SERVING_CONTAINER" 2>/dev/null || true

@@ -1,19 +1,20 @@
 name: 4 - Continuous Deployment
 
 on:
+  # Dispara quando o workflow 3 termina.
   workflow_run:
-    workflows:
-      - "3 - Continuous Staging"
-    types:
-      - completed
+    workflows: ["3 - Continuous Staging"]
+    types: [completed]
 
 jobs:
-  continuous-deployment:
-    if: >
-      github.event.workflow_run.conclusion == 'success'
+  deploy:
+    # Só corre se o CS passou.
+    if: github.event.workflow_run.conclusion == 'success'
 
+    # Self-hosted runner na VM1 (onde a produção vive).
     runs-on: [self-hosted, linux, x64, deployment]
 
+    # Só leitura — este workflow consome a imagem, nunca a empurra.
     permissions:
       contents: read
       packages: read
@@ -21,51 +22,26 @@ jobs:
     env:
       SERVING_IMAGE: ghcr.io/luispereira15/laia-serving
       PRODUCTION_CONTAINER: flight-api
-
+      # IP absoluto da VM2 (a VM1 precisa de atravessar a rede DEI).
       MLFLOW_TRACKING_URI: http://10.17.0.238:5000
       MLFLOW_MODEL_NAME: flight-delay-classifier
 
     steps:
-      - name: Show deployment information
-        run: |
-          echo "Continuous Deployment started"
-          echo "Runner: $(hostname)"
-          echo "Serving image: $SERVING_IMAGE:production"
-          echo "MLflow: $MLFLOW_TRACKING_URI"
-
-      - name: Check Docker
-        run: |
-          docker --version
-          docker compose version
-
-      - name: Check MLflow
-        run: |
-          curl --fail --silent --show-error \
-            http://10.17.0.238:5000/ > /dev/null
-
-          echo "MLflow is reachable from deployment VM"
-
-      - name: Log in to GHCR
-        uses: docker/login-action@v4
+      # Autentica no GHCR para puxar a imagem privada.
+      - uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Pull production serving image
-        run: |
-          docker pull $SERVING_IMAGE:production
+      # Sanity-check: a imagem inclui o módulo do monitor que vai ser preciso a seguir.
+      - name: Check serving image includes the monitor
+        run: docker run --rm "$SERVING_IMAGE:production" python -m src.monitoring.report --help
 
-      - name: Check that the serving image includes the monitor
-        run: |
-          docker run --rm "$SERVING_IMAGE:production" python -m src.monitoring.report --help
-
-      - name: Remove previous production container
-        run: |
-          docker rm -f "$PRODUCTION_CONTAINER" 2>/dev/null || true
-
+      # Arranca o container de produção com restart automático e volume persistente.
       - name: Start production container
         run: |
+          docker rm -f "$PRODUCTION_CONTAINER" 2>/dev/null || true
           docker run -d \
             --name "$PRODUCTION_CONTAINER" \
             --restart unless-stopped \
@@ -80,28 +56,18 @@ jobs:
             -e API_PORT="8000" \
             $SERVING_IMAGE:production
 
+      # Espera a API ficar pronta (30 × 2s), senão imprime logs e falha.
       - name: Wait for production API
         run: |
-          echo "Waiting for production API..."
-
           for i in $(seq 1 30); do
-            if curl --fail --silent \
-              http://localhost:8080/health > /dev/null; then
-
-              echo "Production API is ready"
-              curl http://localhost:8080/health
-              exit 0
-            fi
-
-            echo "Attempt $i/30 - production API not ready yet"
+            curl --fail --silent http://localhost:8080/health > /dev/null && exit 0
             sleep 2
           done
-
-          echo "Production API did not become ready"
           docker logs "$PRODUCTION_CONTAINER"
           exit 1
 
-      - name: Start monitoring reports
+      # Arranca o monitor sidecar — partilha o volume com o flight-api.
+      - name: Start monitoring sidecar
         env:
           ORDERED_LABELS: ${{ vars.MONITOR_ORDERED_LABELS }}
           GRACE_HOURS: ${{ vars.MONITOR_LABEL_GRACE_HOURS }}
@@ -119,6 +85,6 @@ jobs:
             -e MLFLOW_MODEL_NAME="$MLFLOW_MODEL_NAME" \
             "$SERVING_IMAGE:production" python -m src.monitoring.report --watch
 
-      - name: Verify the monitor can see the shared journal
-        run: |
-          docker exec flight-monitor test -s /monitor/events.sqlite
+      # Confirma que o monitor já vê o SQLite partilhado.
+      - name: Verify monitor sees the shared journal
+        run: docker exec flight-monitor test -s /monitor/events.sqlite
