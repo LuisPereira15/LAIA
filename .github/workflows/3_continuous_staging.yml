@@ -32,7 +32,42 @@ jobs:
       # Checkout no SHA validado (para o E2E ter os testes certos).
       - uses: actions/checkout@v6
         with:
-          ref: ${{ github.event.workflow_run.head_sha }}
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          fetch-depth: 0
+
+      - name: Validate the candidate commit
+        run: |
+          [[ "$CANDIDATE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          git merge-base --is-ancestor "$CANDIDATE_SHA" HEAD
+
+      - name: Verify the registered model for manual recovery
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          [[ "$EXPECTED_VERSION" =~ ^[1-9][0-9]*$ ]]
+          python3 - <<'PY'
+          import json
+          import os
+          from urllib.parse import urlencode
+          from urllib.request import urlopen
+
+          def get(endpoint, **params):
+              url = 'http://localhost:5000/api/2.0/mlflow/' + endpoint + '?' + urlencode(params)
+              with urlopen(url, timeout=10) as response:
+                  return json.load(response)
+
+          version = get('model-versions/get', name=os.environ['MLFLOW_MODEL_NAME'],
+                        version=os.environ['EXPECTED_VERSION'])['model_version']
+          sha = os.environ['CANDIDATE_SHA']
+          if version['status'] != 'READY' or 'commit-' + sha not in version.get('aliases', []):
+              raise SystemExit('Model must be ready and associated with the selected commit')
+          run = get('runs/get', run_id=version['run_id'])['run']
+          tags = {tag['key']: tag['value'] for tag in run['data']['tags']}
+          if run['info']['status'] != 'FINISHED' or tags.get('commit_sha') != sha:
+              raise SystemExit('The training run must have finished for the selected commit')
+          files = get('artifacts/list', run_id=version['run_id'], path='monitoring').get('files', [])
+          if not any(item['path'] == 'monitoring/reference.json' for item in files):
+              raise SystemExit('The trained version is missing its monitoring reference')
+          PY
 
       # Autentica no GHCR para puxar e empurrar imagens.
       - uses: docker/login-action@v4
@@ -51,12 +86,12 @@ jobs:
             -p 8001:8000 \
             -e MLFLOW_TRACKING_URI="$MLFLOW_TRACKING_URI" \
             -e MLFLOW_MODEL_NAME="$MLFLOW_MODEL_NAME" \
-            -e MODEL_ALIAS="staging" \
+            -e MODEL_ALIAS="commit-$CANDIDATE_SHA" \
             -e MONITOR_DB=/tmp/monitor.sqlite \
             -e API_MAX_INSTANCES="100000" \
             -e API_BATCH_SIZE="10000" \
             -e API_PORT="8000" \
-            $SERVING_IMAGE:staging
+            "$SERVING_IMAGE:$CANDIDATE_SHA"
 
       # Espera a API ficar pronta (30 × 2s), senão imprime logs e falha.
       - name: Wait for staging API
