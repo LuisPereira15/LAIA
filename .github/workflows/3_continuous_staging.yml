@@ -144,3 +144,7 @@ jobs:
       - name: Stop staging serving container
         if: always()
         run: docker rm -f "$STAGING_CONTAINER" 2>/dev/null || true
+
+      - name: Drop per-commit SHA images (already promoted)
+        if: always()
+        run: docker rmi "$TRAINING_IMAGE:$COMMIT_SHA" "$SERVING_IMAGE:$COMMIT_SHA" 2>/dev/null || true
