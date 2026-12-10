@@ -2,7 +2,7 @@
 
 Projeto desenvolvido no âmbito da unidade curricular **Laboratório Avançado de Inteligência Artificial (LAIA)**. O objetivo é construir uma pipeline MLOps end-to-end para prever a severidade de atrasos à chegada de voos domésticos nos Estados Unidos, garantindo reprodutibilidade, versionamento, testes automáticos, promoção controlada de modelos e deployment automatizado.
 
-O sistema cobre o fluxo completo desde o código e treino até à disponibilização de uma API de inferência em produção.
+O sistema cobre o fluxo completo desde o código e treino até à disponibilização de uma API de inferência em produção..
 
 ---
 
@@ -703,7 +703,10 @@ Em staging, os testes HTTP enviam dois voos, repetem a entrega das labels e veri
 ## Tecnologias principais
 
 Python 3.12 · scikit-learn · pandas · MLflow · FastAPI · Pydantic · Uvicorn · Docker · Docker Compose · GitHub Actions · GitHub Container Registry · pytest
- 
- < ! - -   t r i g g e r   p i p e l i n e   a f t e r   C I / C D   c l e a n u p   - - >  
-  
+
+ 
+ < ! - -   t r i g g e r   p i p e l i n e   a f t e r   C I / C D   c l e a n u p   - - > 
+ 
+ 
+ 
  
