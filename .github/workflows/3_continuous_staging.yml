@@ -97,7 +97,7 @@ jobs:
       # Espera a API ficar pronta (30 × 2s), senão imprime logs e falha.
       - name: Wait for staging API
         run: |
-          for i in $(seq 1 30); do
+          for i in $(seq 1 60); do
             curl --fail --silent http://localhost:8001/health > /dev/null && exit 0
             sleep 2
           done
