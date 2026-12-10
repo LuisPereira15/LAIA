@@ -1,20 +1,14 @@
 name: 4 - Continuous Deployment
 
 on:
-  # Dispara quando o workflow 3 termina.
   workflow_run:
     workflows: ["3 - Continuous Staging"]
     types: [completed]
 
 jobs:
   deploy:
-    # Só corre se o CS passou.
     if: github.event.workflow_run.conclusion == 'success'
-
-    # Self-hosted runner na VM1 (onde a produção vive).
     runs-on: [self-hosted, linux, x64, deployment]
-
-    # Só leitura — este workflow consome a imagem, nunca a empurra.
     permissions:
       actions: read
       contents: read
@@ -23,7 +17,6 @@ jobs:
     env:
       SERVING_IMAGE: ghcr.io/luispereira15/laia-serving
       PRODUCTION_CONTAINER: flight-api
-      # IP absoluto da VM2 (a VM1 precisa de atravessar a rede DEI).
       MLFLOW_TRACKING_URI: http://10.17.0.238:5000
       MLFLOW_MODEL_NAME: flight-delay-classifier
 
@@ -35,7 +28,11 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # Sanity-check: a imagem inclui o módulo do monitor que vai ser preciso a seguir.
+      # Garante que a VM1 corre a imagem acabada de promover, não uma em cache.
+      - name: Pull the promoted production image
+        run: docker pull "$SERVING_IMAGE:production"
+
+      # Sanity-check: a imagem inclui o módulo do monitor.
       - name: Check serving image includes the monitor
         run: docker run --rm "$SERVING_IMAGE:production" python -m src.monitoring.report --help
 
@@ -57,10 +54,10 @@ jobs:
             -e API_PORT="8000" \
             "$SERVING_IMAGE:production"
 
-      # Espera a API ficar pronta (30 × 2s), senão imprime logs e falha.
+      # Espera a API ficar pronta — 120 × 2s = 4 min (o 1.2GB demora a carregar).
       - name: Wait for production API
         run: |
-          for i in $(seq 1 30); do
+          for i in $(seq 1 120); do
             curl --fail --silent http://localhost:8080/health > /dev/null && exit 0
             sleep 2
           done
