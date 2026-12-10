@@ -66,3 +66,9 @@ jobs:
         run: |
           docker push $TRAINING_IMAGE:$COMMIT_SHA
           docker push $SERVING_IMAGE:$COMMIT_SHA
+
+      - name: Clean up Docker build cache and dangling images
+        if: always()
+        run: |
+          docker builder prune -f
+          docker image prune -f
