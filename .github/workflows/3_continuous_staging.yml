@@ -20,8 +20,9 @@ jobs:
       packages: write
 
     env:
-      # SHA do código validado, para referenciar a imagem training no E2E e na promoção.
       COMMIT_SHA: ${{ github.event.workflow_run.head_sha }}
+      CANDIDATE_SHA: ${{ github.event.workflow_run.head_sha }}    # <-- NOVO
+      EXPECTED_VERSION: ${{ github.event.inputs.expected_version }}  # <-- NOVO (vazio no fluxo normal, OK)
       TRAINING_IMAGE: ghcr.io/luispereira15/laia-training
       SERVING_IMAGE: ghcr.io/luispereira15/laia-serving
       MLFLOW_TRACKING_URI: http://host.docker.internal:5000
