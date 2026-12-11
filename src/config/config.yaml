@@ -8,6 +8,7 @@ mlflow:
 
 data:
   processed_path: src/data/processed/cleaned_flights_data.csv
+  continuous_training_path: null   # optional CT increment, merged only into the production refit
   # 2M total with 60/20/20 split across the temporal partitions.
   # Train: 2022 Jan-Sep. Validation: 2022 Oct-Dec. Test: 2023.
   sample_size: 1200000

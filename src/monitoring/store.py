@@ -15,8 +15,8 @@ def event_digest(kind, body, payload):
         # The input hash covers the original distance and departure time.
         # Keep the same identity as rows saved before these fields were added.
         rows = [{key: value for key, value in row.items()
-                 if key not in ('distance_miles', 'departure_hhmm')}
-                for row in body['rows']]
+            if key not in ('distance_miles', 'departure_hhmm', 'raw')}  # <-- add 'raw'
+        for row in body['rows']]
         payload = json.dumps({**body, 'rows': rows}, separators=(',', ':'), sort_keys=True, ensure_ascii=False)
     return hashlib.sha256(payload.encode()).hexdigest()
 
