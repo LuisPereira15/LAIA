@@ -49,6 +49,8 @@ def load_config(path: Path | None = None) -> dict:
         config['mlflow'][key] = os.getenv(f'MLFLOW_{key.upper()}', config['mlflow'][key])
     if os.getenv('DATA_PATH'):
         config['data']['processed_path'] = os.environ['DATA_PATH']
+    if os.getenv('CT_DATA_PATH'):
+        config['data']['continuous_training_path'] = os.environ['CT_DATA_PATH']
     for env, key in [('TRAIN_SAMPLE_SIZE', 'sample_size'),
                      ('VALIDATION_SAMPLE_SIZE', 'validation_sample_size'),
                      ('TEST_SAMPLE_SIZE', 'test_sample_size')]:
@@ -86,6 +88,9 @@ def validate_config(config: dict) -> None:
     size = training.get('refit_full_sample_size')
     if size is not None and size < len(config['features']['target_classes']):
         raise ValueError('refit_full_sample_size must allow at least one row per target class, or be null')
+    ct_path = config['data'].get('continuous_training_path')
+    if ct_path is not None and not isinstance(ct_path, str):
+        raise ValueError('continuous_training_path must be a string path or null')
 
 
 def data_path(config: dict) -> Path:
@@ -149,6 +154,31 @@ def load_dataset(config: dict) -> pd.DataFrame:
     if missing_columns:
         raise ValueError(f'Missing CSV columns: {sorted(missing_columns)}')
     return pd.read_csv(data_path(config), usecols=columns, dtype=column_dtypes(config))
+
+
+def load_continuous_training(config: dict) -> pd.DataFrame:
+    """Load the optional continuous-training increment, or an empty frame.
+
+    The increment holds recently observed flights (from the /labels feedback
+    loop) in the same schema as the processed CSV. It is merged only into the
+    production refit, never into the honest train/validation/test partitions.
+    Returns an empty frame when no path is configured or the file is absent.
+    """
+    path = config['data'].get('continuous_training_path')
+    if not path:
+        return pd.DataFrame()
+    path = Path(path)
+    if not path.exists() or path.stat().st_size == 0:
+        print(f'No continuous-training increment at {path}; skipping', flush=True)
+        return pd.DataFrame()
+    columns = list(dict.fromkeys(['YEAR'] + base_feature_columns(config) + [config['features']['target']]))
+    header = pd.read_csv(path, nrows=0)
+    missing = set(columns) - set(header.columns)
+    if missing:
+        raise ValueError(f'Continuous-training CSV missing columns: {sorted(missing)}')
+    frame = pd.read_csv(path, usecols=columns)
+    classes = config['features']['target_classes']
+    return frame[frame[config['features']['target']].isin(classes)].dropna(subset=columns).reset_index(drop=True)
 
 
 def validate_dataset(df: pd.DataFrame, config: dict) -> None:
@@ -480,6 +510,18 @@ def train_all_models(config: dict, commit_sha: str | None = None) -> dict:
                 config['training'].get('refit_full_sample_size'))
             del df_again
             gc.collect()
+            # Continuous training: merge recently observed flights (from /labels)
+            # into the PRODUCTION refit only. The honest test metrics above come
+            # from refit_train (train_year) and stay unaffected.
+            ct_increment = load_continuous_training(config)
+            if not ct_increment.empty:
+                seed = config['data']['random_seed']
+                refit_full_train = (pd.concat([refit_full_train, ct_increment], ignore_index=True)
+                                    .sample(frac=1, random_state=seed).reset_index(drop=True))
+                mlflow.log_metric('continuous_training_rows', len(ct_increment))
+                mlflow.log_param('continuous_training_sha256',
+                                 dataset_sha256(Path(config['data']['continuous_training_path'])))
+                print(f'Merged {len(ct_increment):,} continuous-training rows into the production refit', flush=True)
             production_model = build_pipeline(
                 config, make_classifier(config['models'][best['model']]['type'], best['params']))
             if not fit_with_warnings(production_model, refit_full_train, config):
