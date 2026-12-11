@@ -94,8 +94,10 @@ def test_input_adapter_accepts_valid_bts_fields(config, valid_bts_frame):
 
     transformed = adapter.fit_transform(valid_bts_frame)
 
-    # Adapter returns the raw base columns; derived ones are added by FeatureEngineer later.
-    assert list(transformed.columns) == base_feature_columns(config)
+    # Adapter returns the raw base columns, plus YEAR as a transient column
+    # used by FeatureEngineer for the cross-year temporal index. YEAR is
+    # dropped by the feature filter before the ColumnTransformer sees it.
+    assert set(transformed.columns) == set(base_feature_columns(config)) | {"YEAR"}
     assert len(transformed) == len(valid_bts_frame)
 
 
@@ -104,6 +106,7 @@ def test_input_adapter_derives_calendar_features(config, valid_bts_frame):
 
     transformed = adapter.fit_transform(valid_bts_frame)
 
+    assert transformed["YEAR"].tolist() == [2022.0, 2022.0, 2022.0]
     assert transformed["MONTH"].tolist() == [1.0, 1.0, 1.0]
     assert transformed["DAY_OF_WEEK"].tolist() == [1.0, 2.0, 3.0]
 

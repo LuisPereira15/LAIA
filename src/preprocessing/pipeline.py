@@ -38,10 +38,12 @@ def _is_whole_number(values: pd.Series) -> pd.Series:
 class FlightInputAdapter(BaseEstimator, TransformerMixin):
     """Accept BTS or EDA column names and validate required features.
 
-    Maps BTS column names to their EDA equivalents, derives MONTH
+    Maps BTS column names to their EDA equivalents, derives YEAR, MONTH
     and DAY_OF_WEEK from FL_DATE when present, validates value
     ranges, and normalises categorical strings. Extra columns are
-    dropped and row order is preserved.
+    dropped and row order is preserved. YEAR is kept as a transient
+    column when available so that FeatureEngineer can build a cross-year
+    temporal index; it never reaches the ColumnTransformer.
     """
 
     def __init__(self, config: dict) -> None:
@@ -65,7 +67,7 @@ class FlightInputAdapter(BaseEstimator, TransformerMixin):
         """
         data = self._copy_valid_frame(X)
         data = self._rename_bts_to_eda(data)
-        data = self._add_month_and_weekday(data)
+        data = self._add_calendar_features(data)
         data = self._keep_required_features(data)
         data = self._coerce_numeric_columns(data)
         self._check_value_ranges(data)
@@ -90,9 +92,9 @@ class FlightInputAdapter(BaseEstimator, TransformerMixin):
             data = data.rename(columns={bts_name: eda_name})
         return data
 
-    def _add_month_and_weekday(self, data: pd.DataFrame) -> pd.DataFrame:
-        """Derive MONTH and DAY_OF_WEEK from FL_DATE when they are not supplied."""
-        calendar_missing = any(col not in data for col in ['MONTH', 'DAY_OF_WEEK'])
+    def _add_calendar_features(self, data: pd.DataFrame) -> pd.DataFrame:
+        """Derive YEAR, MONTH and DAY_OF_WEEK from FL_DATE when they are not supplied."""
+        calendar_missing = any(col not in data for col in ['YEAR', 'MONTH', 'DAY_OF_WEEK'])
         if 'FL_DATE' not in data or not calendar_missing:
             return data
 
@@ -103,6 +105,8 @@ class FlightInputAdapter(BaseEstimator, TransformerMixin):
 
         if dates.isna().any():
             raise ValueError('FL_DATE cannot be missing when deriving calendar features')
+        if 'YEAR' not in data:
+            data['YEAR'] = dates.dt.year
         if 'MONTH' not in data:
             data['MONTH'] = dates.dt.month
         if 'DAY_OF_WEEK' not in data:
@@ -111,12 +115,21 @@ class FlightInputAdapter(BaseEstimator, TransformerMixin):
         return data
 
     def _keep_required_features(self, data: pd.DataFrame) -> pd.DataFrame:
-        """Keep only the raw input features; derived columns are added later."""
+        """Keep the raw input features and YEAR (transient) when available.
+
+        YEAR is preserved so that FeatureEngineer can build a cross-year
+        temporal index for anti-leakage computations. It is dropped by the
+        feature filter at the end of FeatureEngineer.fit_transform/transform,
+        so it never reaches the ColumnTransformer or the model.
+        """
         required = base_feature_columns(self.config)
         missing = sorted(set(required) - set(data.columns))
         if missing:
             raise ValueError(f'Missing required features: {missing}')
-        return data[required].copy()
+        columns = list(required)
+        if 'YEAR' in data.columns:
+            columns.append('YEAR')
+        return data[columns].copy()
 
     def _coerce_numeric_columns(self, data: pd.DataFrame) -> pd.DataFrame:
         """Convert every numeric column to finite float64, failing otherwise."""
@@ -124,6 +137,8 @@ class FlightInputAdapter(BaseEstimator, TransformerMixin):
                         + self.config['features']['temporal']
                         + self.config['features']['numeric']
                         + ['AIRLINE_ID'])
+        if 'YEAR' in data.columns:
+            base_numeric = base_numeric + ['YEAR']
         for col in base_numeric:
             try:
                 data[col] = pd.to_numeric(data[col], errors='raise').astype('float64')
@@ -200,11 +215,22 @@ class FeatureEngineer(BaseEstimator, TransformerMixin):
 
     Training and inference see DIFFERENT target rates on purpose (no leakage):
 
-    - ``fit_transform`` (training): monthly-expanding mean. A row in month M
-      only sees training rows from months < M. This is what the classifier fits on.
-    - ``transform`` (validation, test, live inference): the frozen full-train rate
-      per key, learned once at fit time. So the classifier never sees
-      its own month during training, and inference is a cheap lookup.
+    - ``fit_transform`` (training): per-period expanding mean. A row in
+      period P only sees training rows from periods < P. When YEAR is
+      available, the period is YEAR*100+MONTH so January 2023 (202301)
+      is strictly after December 2022 (202212) and never contributes to
+      earlier months. When YEAR is not available (legacy single-year
+      training), the period falls back to MONTH alone.
+    - ``transform`` (validation, test, live inference): the frozen
+      full-train rate per key, learned once at fit time. So the
+      classifier never sees its own period during training, and
+      inference is a cheap lookup.
+
+    The fallback for rows with no prior history uses a CAUSAL monthly
+    prior: for each period, the average rate over strictly earlier
+    periods. For the very first period, a uniform 1/3 prior is used,
+    because no past exists yet. This replaces the earlier global prior,
+    which included future periods and was therefore leaky.
 
     Traffic counts have no target, so one table is learned at fit and reused.
     All stored state is primitive and cloudpickle-safe.
@@ -222,7 +248,7 @@ class FeatureEngineer(BaseEstimator, TransformerMixin):
         """Fit the lookups and return the training frame with anti-leakage rates.
 
         Two things happen here that ``transform`` alone cannot do:
-        1. Compute per-row target rates using only earlier months (expanding mean).
+        1. Compute per-row target rates using only earlier periods (expanding mean).
         2. Save the full-train rates aside for later inference use.
         """
         if y is None:
@@ -231,7 +257,9 @@ class FeatureEngineer(BaseEstimator, TransformerMixin):
         # String target so equality checks are trivial.
         y_str = pd.Series(np.asarray(y), index=X.index).astype(str)
 
-        # Global priors: used when a key was never seen during training.
+        # Global prior over the whole training set. Used ONLY at inference, as
+        # fallback for keys the model never saw. Not used in the training-time
+        # expanding mean, which uses the causal monthly prior below (no leakage).
         self.prior_ = (
             float((y_str == 'severe_delay').mean()),
             float((y_str == 'moderate_delay').mean()),
@@ -239,12 +267,26 @@ class FeatureEngineer(BaseEstimator, TransformerMixin):
 
         data = X.copy()
 
+        # Build the temporal index. YEAR*100+MONTH gives a chronological order
+        # across years (202212 < 202301 < 202302), so the expanding mean never
+        # pulls a future month into a past one. Without YEAR (legacy single-year
+        # case), we fall back to MONTH alone.
+        if 'YEAR' in data.columns:
+            temporal_index = (data['YEAR'].astype(int) * 100 + data['MONTH'].astype(int))
+        else:
+            temporal_index = data['MONTH'].astype(int)
+
+        # Causal monthly prior: for each period, the (severe, moderate) rate of
+        # strictly earlier periods only. Used as a per-period fallback when a
+        # (key, period) pair has no prior history. Strictly backward-looking.
+        self._causal_prior_ = self._causal_monthly_prior(temporal_index, y_str)
+
         # One pass per grouping key (ORIGIN, DEST, CARRIER, ROUTE):
-        # - training rows get an expanding-mean rate (prior months only)
+        # - training rows get an expanding-mean rate (prior periods only)
         # - the frozen full-train rate is stored for inference
         self._frozen_rates_: dict[str, dict] = {}
         for name, keys in self._rate_keys(data).items():
-            severe, moderate = self._expanding_rates(keys, data['MONTH'], y_str)
+            severe, moderate = self._expanding_rates(keys, temporal_index, y_str)
             data[f'{name}_SEVERE_RATE'] = severe
             data[f'{name}_MODERATE_RATE'] = moderate
             self._frozen_rates_[name] = self._frozen_rate(keys, y_str)
@@ -255,6 +297,8 @@ class FeatureEngineer(BaseEstimator, TransformerMixin):
         data['IS_WEEKEND'] = self._is_weekend(data)
 
         self.fitted_ = True
+        # feature_columns does not include YEAR, so the transient column is
+        # dropped here before the ColumnTransformer ever sees it.
         return data[feature_columns(self.config)]
 
     def transform(self, X: pd.DataFrame) -> pd.DataFrame:
@@ -270,6 +314,7 @@ class FeatureEngineer(BaseEstimator, TransformerMixin):
 
         data['SCHEDULED_FLIGHTS_IN_HOUR'] = self._traffic(data)
         data['IS_WEEKEND'] = self._is_weekend(data)
+        # YEAR (if present) is filtered out here, same as in fit_transform.
         return data[feature_columns(self.config)]
 
     # ------------------------------------------------------------------ keys
@@ -299,47 +344,91 @@ class FeatureEngineer(BaseEstimator, TransformerMixin):
 
     # ---------------------------------------------------------- target rates
 
-    def _expanding_rates(self, keys: pd.Series, months: pd.Series,
-                          y_str: pd.Series) -> tuple[np.ndarray, np.ndarray]:
-        """Per-row (severe_rate, moderate_rate) using only prior months for each key.
+    def _causal_monthly_prior(self, periods: pd.Series,
+                               y_str: pd.Series) -> tuple[dict, dict]:
+        """Per-period causal prior: average rate over strictly earlier periods.
 
-        Steps:
-          1. Group by (key, month): how many severe/moderate labels and total rows.
-          2. Cumulative sum per key, sorted by month.
-          3. Subtract the current month's own contribution -> strictly prior totals.
-          4. Divide to get the rate; no prior data -> fall back to the global prior.
-          5. Join the per-(key, month) rate back to each row in original order.
+        For each period P, returns P(severe) and P(moderate) computed over all
+        training rows whose period is strictly less than P. The very first
+        period (no past) falls back to the uniform 1/3 prior.
+
+        Returns:
+            Two dicts, each mapping period (int) -> rate (float).
         """
-        # 1. Per (key, month) counts.
         monthly = (
             pd.DataFrame({
-                'key':      keys.astype(str).to_numpy(),
-                'month':    months.astype(int).to_numpy(),
+                'period':   periods.astype(int).to_numpy(),
                 'severe':   (y_str == 'severe_delay').to_numpy().astype('int64'),
                 'moderate': (y_str == 'moderate_delay').to_numpy().astype('int64'),
             })
-            .groupby(['key', 'month'])
+            .groupby('period')
+            .agg(severe=('severe', 'sum'),
+                 moderate=('moderate', 'sum'),
+                 n=('severe', 'size'))
+            .sort_index()
+        )
+
+        # Strictly backward-looking cumulative sums.
+        cum_severe   = monthly['severe'].cumsum()   - monthly['severe']
+        cum_moderate = monthly['moderate'].cumsum() - monthly['moderate']
+        cum_n        = monthly['n'].cumsum()        - monthly['n']
+
+        safe_n = cum_n.where(cum_n > 0)
+        severe_prior   = (cum_severe   / safe_n).fillna(1.0 / 3.0)
+        moderate_prior = (cum_moderate / safe_n).fillna(1.0 / 3.0)
+
+        return (
+            {int(p): float(v) for p, v in severe_prior.items()},
+            {int(p): float(v) for p, v in moderate_prior.items()},
+        )
+
+    def _expanding_rates(self, keys: pd.Series, periods: pd.Series,
+                          y_str: pd.Series) -> tuple[np.ndarray, np.ndarray]:
+        """Per-row (severe_rate, moderate_rate) using only prior periods for each key.
+
+        Steps:
+          1. Group by (key, period): how many severe/moderate labels and total rows.
+          2. Cumulative sum per key, sorted by period.
+          3. Subtract the current period's own contribution -> strictly prior totals.
+          4. Divide to get the rate; no prior data -> fall back to the causal
+             monthly prior of this period (strictly backward), or 1/3 for the
+             very first period.
+          5. Join the per-(key, period) rate back to each row in original order.
+        """
+        # 1. Per (key, period) counts.
+        monthly = (
+            pd.DataFrame({
+                'key':      keys.astype(str).to_numpy(),
+                'period':   periods.astype(int).to_numpy(),
+                'severe':   (y_str == 'severe_delay').to_numpy().astype('int64'),
+                'moderate': (y_str == 'moderate_delay').to_numpy().astype('int64'),
+            })
+            .groupby(['key', 'period'])
             .agg(severe=('severe', 'sum'),
                  moderate=('moderate', 'sum'),
                  n=('severe', 'size'))
             .reset_index()
-            .sort_values(['key', 'month'])
+            .sort_values(['key', 'period'])
         )
 
-        # 2 + 3. Running total per key, minus this month -> strictly prior view.
+        # 2 + 3. Running total per key, minus this period -> strictly prior view.
         for col in ['severe', 'moderate', 'n']:
             monthly[f'cum_{col}'] = monthly.groupby('key')[col].cumsum() - monthly[col]
 
-        # 4. Rate = prior positives / prior rows; empty prior -> global prior.
+        # 4. Rate = prior positives / prior rows; empty prior -> causal monthly
+        #    prior of this period (strictly backward-looking). Never a global
+        #    prevalence that would include future periods.
         safe_n = monthly['cum_n'].where(monthly['cum_n'] > 0)
-        monthly['severe_rate']   = (monthly['cum_severe']   / safe_n).fillna(self.prior_[0])
-        monthly['moderate_rate'] = (monthly['cum_moderate'] / safe_n).fillna(self.prior_[1])
+        severe_fallback   = monthly['period'].map(self._causal_prior_[0])
+        moderate_fallback = monthly['period'].map(self._causal_prior_[1])
+        monthly['severe_rate']   = (monthly['cum_severe']   / safe_n).fillna(severe_fallback)
+        monthly['moderate_rate'] = (monthly['cum_moderate'] / safe_n).fillna(moderate_fallback)
 
-        # 5. Map (key, month) -> (severe_rate, moderate_rate), then look up per row.
-        lookup = {(row.key, row.month): (float(row.severe_rate), float(row.moderate_rate))
+        # 5. Map (key, period) -> (severe_rate, moderate_rate), then look up per row.
+        lookup = {(row.key, row.period): (float(row.severe_rate), float(row.moderate_rate))
                   for row in monthly.itertuples()}
-        pairs = np.array([lookup[(k, m)]
-                          for k, m in zip(keys.astype(str), months.astype(int))])
+        pairs = np.array([lookup[(k, p)]
+                          for k, p in zip(keys.astype(str), periods.astype(int))])
         return pairs[:, 0], pairs[:, 1]
 
     @staticmethod

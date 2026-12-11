@@ -121,11 +121,16 @@ def test_classify_empty_instances_returns_empty_list(client):
     assert response.json() == {"classifications": []}
 
 
-def test_classify_missing_instances_key_returns_empty_list(client):
+def test_classify_missing_instances_key_is_rejected(client):
+    # The leaderboard contract requires `instances`; a request without that
+    # key is a malformed envelope, not a batch of zero flights.
     response = client.post("/classify", json={"request_id": "r", "mode": "live"})
 
-    assert response.status_code == 200
-    assert response.json() == {"classifications": []}
+    assert response.status_code == 422
+    body = response.json()
+    assert "detail" in body
+    # The error names the missing field so the caller can fix the payload.
+    assert any(err.get("loc", [])[-1] == "instances" for err in body["detail"])
 
 
 def test_classify_imputes_invalid_distance(client, valid_instance):

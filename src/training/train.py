@@ -478,12 +478,10 @@ def train_all_models(config: dict, commit_sha: str | None = None) -> dict:
     with mlflow.start_run(run_name=f'final_{commit[:7]}',
                           tags={**common_tags, 'role': 'final', 'selected_run_id': best['run_id']}) as run:
         final_run_id = run.info.run_id
-        production_refit_rows = len(refit_full_train) if refit_full_train is not None else len(refit_train)
         mlflow.log_params({'selected_model': best['model'], **best['params'],
-                           'train_rows': len(refit_train), 'test_rows': len(test),
-                           'refit_on_full_train_year': config['training']['refit_on_full_train_year'],
-                           'refit_on_train_and_test': config['training'].get('refit_on_train_and_test', False),
-                           'production_refit_rows': production_refit_rows})
+                'train_rows': len(refit_train), 'test_rows': len(test),
+                'refit_on_full_train_year': config['training']['refit_on_full_train_year'],
+                'refit_on_train_and_test': config['training'].get('refit_on_train_and_test', False)})
 
         # 1. TEST model: fit on refit_train (train_year only), evaluate on test.
         #    These metrics are the honest report: the test year is unseen here.
@@ -530,7 +528,14 @@ def train_all_models(config: dict, commit_sha: str | None = None) -> dict:
         else:
             production_model = final_model
             registered_source = 'refit (train_year only)'
-        mlflow.log_param('registered_model_source', registered_source)
+
+        # Count the production refit rows AFTER sampling and the optional CT merge,
+        # so the logged parameter and the summary reflect what the production model
+        # actually saw -- not the train_year-only refit that was the pre-sampling
+        # default.
+        production_refit_rows = len(refit_full_train) if refit_full_train is not None else len(refit_train)
+        mlflow.log_params({'registered_model_source': registered_source,
+                           'production_refit_rows': production_refit_rows})
         log_feature_importance(production_model)
 
         # 3. Log and verify the PRODUCTION model (never the test-only one).
