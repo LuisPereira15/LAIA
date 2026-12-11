@@ -2,10 +2,6 @@
 
 Projeto desenvolvido no âmbito da unidade curricular **Laboratório Avançado de Inteligência Artificial (LAIA)**. O objetivo é construir uma pipeline MLOps end-to-end para prever a severidade de atrasos à chegada de voos domésticos nos Estados Unidos, com ênfase em reprodutibilidade, versionamento, testes automáticos, promoção controlada de modelos, deployment automatizado e monitorização em produção.
 
-O sistema cobre o fluxo completo: do código e treino até à disponibilização de uma API de inferência em produção, que é avaliada em tempo real por um leaderboard do docente.
-
-> **Contexto do desafio.** Desde 30 de novembro de 2026, um avaliador externo chama o endpoint `/classify` a cada 30 minutos com ~1000 voos novos, por ordem temporal, e ranqueia as equipas pela média de **macro-F1 das últimas 24 horas**. Um ambiente de *sandbox* (janeiro de 2024) envia amostras fixas e devolve os resultados reais em `/labels`, sem pontuar. Só informação disponível **antes da partida programada** pode ser usada — qualquer campo pós-partida (atraso real, cancelamento, taxi times) é proibido.
-
 ---
 
 ## Índice

@@ -1,4 +1,14 @@
-"""Build a training CSV from flights with matched delay labels in SQLite. Uses live feedback by default."""
+"""Build a training CSV from flights with matched delay labels in SQLite. Uses live feedback by default.
+
+Reads flights whose true labels have arrived and matched, maps the stored raw
+BTS fields to the EDA training schema, and writes them as a CSV increment and an
+MLflow artifact. A later retrain merges this increment with the base dataset so
+the target-rate and traffic tables learn from recently observed flights.
+
+Only pre-departure fields plus the real delay category are written; no
+post-departure outcome is ever kept. Sandbox feedback is excluded by default
+because its sample is fixed and repeated, which would overweight a few flights.
+"""
 
 from __future__ import annotations
 
