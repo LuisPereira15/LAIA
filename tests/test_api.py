@@ -395,8 +395,27 @@ def test_daily_reports_on_metrics(monitoring_client, valid_instance, tmp_path):
     assert value(samples, 'distance_psi', 'live') > 0
     assert value(samples, 'alert_state', 'live', kind='distance_drift', group='all', state='alert') == 1
     assert value(samples, 'alert_state', 'live', kind='performance_drop', group='all', state='missing_reference') == 1
+    assert value(samples, 'evaluated_flights', 'live', group='all', decision='missing_reference') == 0
+    assert value(samples, 'f1_comparison', 'live', group='all', measure='reference') is None
     assert value(samples, 'input_drift_alert', 'live', feature='origin') == 0
     print('Mesmo request_id: sandbox tem cobertura 100% e F1 1. Em live a cobertura é 0% e o alerta de PSI já está ativo.')
+
+    # Use the fully labelled sandbox batch as a known baseline for this test.
+    with closing(app.state.journal.connect()) as db:
+        baseline = daily_snapshot(db, 'sandbox', day, True, tmp_path, False)['versions']['7']
+    write_json(tmp_path / 'reference-7.json', {
+        'version': '7', 'classes': baseline['classes'], 'inputs': baseline['inputs'], 'groups': baseline['groups'],
+    })
+    for mode in ('sandbox', 'live'):
+        refresh(mode, day)
+    samples = scrape()
+    assert value(samples, 'f1_comparison', 'sandbox', group='all', measure='reference') == 1
+    assert value(samples, 'f1_comparison', 'sandbox', group='all', measure='f1_drop') == 0
+    assert value(samples, 'f1_comparison', 'sandbox', group='all', measure='f1_drop_limit') == 0.05
+    assert value(samples, 'evaluated_flights', 'sandbox', group='all', decision='no_alert') == 1002
+    assert value(samples, 'f1_comparison', 'live', group='origin/ATL', measure='f1_drop_limit') == 0.10
+    assert value(samples, 'f1_comparison', 'live', group='all', measure='f1_drop') is None
+    assert value(samples, 'evaluated_flights', 'live', group='all', decision='low_coverage') == 0
 
     tomorrow = '2025-05-16'
     assert client.post('/classify', json={'mode': 'live', 'request_id': 'next',

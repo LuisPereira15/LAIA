@@ -368,11 +368,11 @@ Executa em pushes e Pull Requests para `main`.
 Responsabilidades:
 
 1. checkout do código;
-2. validação do runner e Docker;
-3. unit tests de treino/preprocessing e API;
-4. build das imagens de training e serving;
-5. tag das imagens com o SHA do commit;
-6. publicação no GHCR quando a execução corresponde a um push na `main`.
+2. testes de treino, API e monitoring em Docker;
+3. build das imagens de training e serving;
+4. tag das imagens com o SHA do commit;
+5. publicação no GHCR quando a execução corresponde a um push na `main`;
+6. limpeza da cache de build e das imagens sem tag no fim do job.
 
 Pull Requests externos não são executados no self-hosted runner.
 
@@ -389,9 +389,9 @@ Ficheiro:
 Responsabilidades:
 
 1. obter o SHA da execução anterior;
-2. validar dataset e MLflow;
-3. fazer pull da `training:<SHA>`;
-4. executar o treino em Docker;
+2. obter o código desse commit;
+3. autenticar no GHCR;
+4. executar o treino em Docker com a imagem `training:<SHA>` e o dataset da VM2;
 5. registar o modelo como `commit-<SHA>`;
 6. arrancar temporariamente `serving:<SHA>`;
 7. executar E2E tests contra a API real;
@@ -413,10 +413,10 @@ Ficheiro:
 
 Responsabilidades:
 
-1. pull de `serving:staging`;
-2. arrancar a API com `MODEL_ALIAS=staging`;
+1. validar o SHA candidato;
+2. arrancar a API com a imagem desse SHA, o alias `commit-<SHA>` e um SQLite temporário;
 3. executar health check;
-4. executar novamente os E2E tests;
+4. executar novamente os E2E e confirmar que os dois voos de sandbox ficaram associados às labels nos relatórios por ronda e por dia;
 5. promover a imagem para `serving:production`;
 6. promover o modelo para `@production`;
 7. remover o container temporário.
@@ -433,13 +433,10 @@ Ficheiro:
 
 Responsabilidades:
 
-1. verificar Docker e conectividade ao MLflow;
-2. fazer login no GHCR;
-3. fazer pull de `serving:production`;
-4. remover o container `flight-api` anterior, caso exista;
-5. arrancar a nova versão com `MODEL_ALIAS=production`;
-6. aguardar pela disponibilidade da API;
-7. validar `/health`.
+1. Obter a imagem `serving:production` do GHCR e verificar que inclui o módulo de monitoring.
+2. Arrancar a API com o alias `production` e aguardar pela resposta de `/health`.
+3. Arrancar o `flight-monitor` e confirmar que vê o SQLite partilhado com a API.
+4. Arrancar o Prometheus e o Grafana, abrir o dashboard pela API do Grafana e confirmar que o Prometheus consegue recolher métricas da API de voos.
 
 O container de produção usa `--restart unless-stopped`, permitindo recuperação automática após reinícios do Docker ou da VM.
 
@@ -686,6 +683,22 @@ O monitor grava os relatórios diários em `/monitor/flight-days/<modo>/<data>.j
 
 O relatório mostra cobertura de labels, matriz de confusão, F1 macro e recall dos atrasos graves, no total, por companhia e por aeroporto de origem. O endpoint `/metrics/` da API expõe contadores de pedidos, latência e erros de escrita.
 
+Com o volume de monitoring partilhado, o mesmo endpoint lê os relatórios diários do monitor. Cada série proveniente desses relatórios identifica o modo (`sandbox` ou `live`). A janela `latest` corresponde ao dia de voo mais recente com relatório nesse modo. A janela `previous` permite acompanhar a chegada de labels ao dia de voo anterior com relatório. As datas mais antigas continuam disponíveis nos ficheiros JSON.
+
+| Métrica Prometheus | Como interpretar |
+|---|---|
+| `flight_monitor_flight_day_timestamp_seconds` | Data dos voos da janela, em segundos Unix à meia-noite UTC. |
+| `flight_monitor_label_coverage_ratio` | Fração de voos com label associada. O valor 1 significa cobertura de 100%. |
+| `flight_monitor_f1_macro` | F1 macro dos voos avaliados. A série aparece a partir da primeira label associada no grupo. |
+| `flight_monitor_f1_comparison` | A etiqueta `measure` distingue o F1 histórico, a queda avaliada (referência menos atual) e o limiar do grupo. |
+| `flight_monitor_evaluated_flights` | Número de voos com resultado associado no grupo. A etiqueta `decision` indica o resultado da regra de F1 ou o motivo que impediu a avaliação. |
+| `flight_monitor_severe_recall_ratio` | Fração dos atrasos graves reais identificados pelo modelo. A série aparece quando o grupo tem pelo menos um atraso grave real. |
+| `flight_monitor_distance_psi` | PSI das distâncias para partidas das 20:45 às 23:59, quando o relatório contínuo inclui a medição. |
+| `flight_monitor_alert_state` | O valor 1 identifica o estado atual em `state` para a regra `kind`. Por exemplo, `state="alert"` indica um alerta ativo e `state="insufficient_data"` indica que faltam observações. |
+| `flight_monitor_input_drift_alert` | O valor 1 indica que o relatório emitiu um alerta para a variável em `feature`. O valor 0 também pode ocorrer quando faltam dados ou referência para avaliar a regra. |
+
+As métricas do modelo identificam a versão em `version`. A cobertura, o F1, o recall e os alertas de desempenho usam os mesmos grupos do relatório, por exemplo `all`, `origin/JFK` e `carrier/7`. Quando o relatório ainda não inclui o ensaio de PSI, o estado de `distance_drift` é `not_evaluated`. Para consultar o F1 global em produção, a expressão PromQL é `flight_monitor_f1_macro{mode="live",window="latest",group="all"}`.
+
 Cada novo treino guarda a referência em `monitoring/reference.json` no MLflow. As entradas vêm da amostra de treino. O desempenho vem do modelo de avaliação no teste histórico, antes de um eventual treino adicional para produção. Quando a referência de desempenho está ausente, o relatório mostra `missing_reference` e continua a calcular as métricas dos voos já avaliados.
 
 Para avaliar uma queda de desempenho, a regra inicial exige 200 voos com labels na janela e na referência, cobertura atual de pelo menos 90% e presença das três classes reais em ambas. O relatório assinala uma queda absoluta de F1 macro de pelo menos 0,05 no total ou 0,10 num grupo. Para acompanhar alterações nas distribuições de entradas, inclui também um ensaio de variação total por origem, companhia e intervalo de distância.
@@ -698,15 +711,59 @@ docker cp distance-reference-15.json flight-monitor:/monitor/
 
 Em staging, os testes HTTP enviam dois voos, repetem a entrega das labels e verificam a cobertura por ronda e data antes de promover a imagem. Em produção, usar uma ronda real de `sandbox` para confirmar este percurso.
 
+### Consultar as métricas no Prometheus
+
+No computador com ligação à VM1 pela VPN, iniciar o Prometheus a partir da raiz do repositório.
+
+```bash
+docker compose -f infra/monitoring/compose.yml up -d
+```
+
+O Prometheus consulta `/metrics/` da VM1 na porta 8080 a cada 30 segundos. O endereço predefinido é `10.17.0.212` e pode ser alterado com a variável `FLIGHT_API_IP`. O histórico da recolha fica no volume Docker `prometheus-data`.
+
+1. Abrir [Targets](http://localhost:9090/targets) e verificar se o alvo `flight-api` aparece como **UP**. Se aparecer **DOWN**, o campo **Last Error** mostra o erro da última recolha.
+2. Na [página de consultas](http://localhost:9090/query), executar `up{job="flight-api"}`. O valor 1 confirma a leitura do endpoint.
+3. Depois de a VM1 receber a versão da API que expõe os relatórios, executar `flight_monitor_label_coverage_ratio{job="flight-api",window="latest",group="all"}`. A tabela identifica o modo e a versão de cada resultado. Uma série aparece quando o monitor tiver gravado o relatório do respetivo modo.
+
+Para suspender a recolha e manter o histórico, executar `docker compose -f infra/monitoring/compose.yml stop`.
+
+### Dashboard local de monitoring
+
+O mesmo comando `docker compose -f infra/monitoring/compose.yml up -d` inicia o Grafana. Abrir o [dashboard de voos](http://localhost:3000/d/laia-flights) no computador onde corre o Docker. O acesso local é de leitura. O Compose carrega a fonte Prometheus e o dashboard guardados em `infra/monitoring/grafana/`.
+
+Para analisar o modelo, escolher `sandbox` ou `live`, a janela `latest` ou `previous` e a versão. O filtro **Grupo** lista os grupos que têm dados no intervalo selecionado. Usar `all` para o resultado global, `origin/JFK` para uma origem ou `carrier/7` para uma companhia. O grupo aplica-se à cobertura, ao desempenho e à regra de queda de F1. O PSI e os alertas de distribuição referem-se ao conjunto de voos do modo, janela e versão.
+
+O topo indica o estado da recolha, a última hora de recolha bem-sucedida e a última data de voo observada no intervalo. Os cartões de cobertura, F1 e recall usam a amostra disponível no fim do intervalo. Quando um novo dia ainda aguarda labels, os gráficos conservam o histórico e os cartões mostram a cobertura atual e a disponibilidade dos resultados desse dia.
+
+A tabela **Desempenho por companhia e origem** mostra o estado de cada grupo para o modo, janela e versão selecionados. Selecionar um grupo na tabela abre os gráficos desse grupo. Um F1 baixo pode ficar sem alerta quando a diferença face à referência histórica do mesmo grupo é inferior ao limiar. O gráfico de PSI mostra na legenda a última medição disponível no intervalo.
+
+Para explicar um alerta, selecionar o grupo e ler **Decisão de F1**. Cada linha compara a versão com a sua própria referência. Por exemplo, passar de 0,45 para 0,33 equivale a uma queda de 0,12 pontos de F1. Num subgrupo com dados suficientes, essa queda ultrapassa o limiar de 0,10. Quando a cobertura é baixa, faltam voos avaliados ou falta uma classe, a coluna **Decisão** indica o motivo e a queda fica por avaliar.
+
+Para validar o deploy, começar pela cobertura de `sandbox` e comparar o valor com `groups.all.coverage` da mesma versão no relatório indicado pela data. Para observar o PSI, ativar o ensaio no monitor contínuo com `MONITOR_TRIAL_LATE_ALERT=1`. O painel marca o limiar experimental de 0,03 e o estado **Por avaliar** indica que o relatório ainda não executou a regra. **Dados insuficientes** indica que a regra ainda não tem observações suficientes para decidir.
+
+Na validação com o avaliador, a v18 publicou um PSI de 0,03449 para os voos de `sandbox` de 31 de janeiro de 2024. O painel mostrou **Alerta** porque havia pelo menos 1 000 distâncias válidas e o PSI ultrapassou 0,03. A alteração na distribuição das distâncias e a queda do F1 são avaliadas por regras independentes.
+
+### Executar o dashboard na VM1
+
+O workflow de deployment copia a configuração de `infra/monitoring` para `~/.local/share/laia-monitoring` do utilizador do runner e arranca os dois serviços. Na VM1, o Prometheus acede à porta 8080 do anfitrião Docker. Para consultar o estado dos serviços:
+
+```bash
+docker ps --filter label=com.docker.compose.project=laia-monitoring
+```
+
+O Prometheus passa a recolher na VM1 mesmo quando o computador pessoal está desligado. O histórico desta instância começa na primeira recolha e fica no volume da VM1. Para consultar o Grafana a partir do computador com VPN e acesso SSH, abrir um túnel na PowerShell e manter essa sessão aberta enquanto se consulta o dashboard.
+
+```powershell
+ssh -N -L 127.0.0.1:3300:127.0.0.1:3000 admin@10.17.0.212
+```
+
+Abrir o [dashboard da VM1 pelo túnel](http://127.0.0.1:3300/d/laia-flights). Confirmar que **Recolha da API** mostra **UP** e comparar a série de PSI da versão selecionada com `/metrics/` da VM1. A porta local 3300 permite manter o Grafana de desenvolvimento na porta 3000.
+
 ---
 
 ## Tecnologias principais
 
 Python 3.12 · scikit-learn · pandas · MLflow · FastAPI · Pydantic · Uvicorn · Docker · Docker Compose · GitHub Actions · GitHub Container Registry · pytest
 
- 
- < ! - -   t r i g g e r   p i p e l i n e   a f t e r   C I / C D   c l e a n u p   - - > 
- 
- 
- 
- 
+
+<!-- trigger pipeline after CI/CD cleanup -->

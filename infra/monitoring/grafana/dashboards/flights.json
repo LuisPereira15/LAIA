@@ -1,0 +1,1182 @@
+{
+  "uid": "laia-flights",
+  "title": "Voos · Monitoring do modelo",
+  "schemaVersion": 39,
+  "editable": false,
+  "timezone": "utc",
+  "time": {
+    "from": "now-24h",
+    "to": "now"
+  },
+  "refresh": "30s",
+  "templating": {
+    "list": [
+      {
+        "name": "mode",
+        "label": "Modo",
+        "description": "Sandbox acompanha os lotes de teste do avaliador. Live acompanha os lotes pontuados e pode aguardar pelas labels.",
+        "type": "custom",
+        "query": "sandbox,live",
+        "current": {
+          "text": "sandbox",
+          "value": "sandbox"
+        },
+        "options": [
+          {
+            "text": "sandbox",
+            "value": "sandbox",
+            "selected": true
+          },
+          {
+            "text": "live",
+            "value": "live",
+            "selected": false
+          }
+        ]
+      },
+      {
+        "name": "window",
+        "label": "Dia de voo",
+        "description": "Latest é o dia de voo mais recente com relatório neste modo. Previous é o dia anterior disponível. A data aparece no topo.",
+        "type": "custom",
+        "query": "latest,previous",
+        "current": {
+          "text": "latest",
+          "value": "latest"
+        },
+        "options": [
+          {
+            "text": "latest",
+            "value": "latest",
+            "selected": true
+          },
+          {
+            "text": "previous",
+            "value": "previous",
+            "selected": false
+          }
+        ]
+      },
+      {
+        "name": "version",
+        "label": "Versão",
+        "description": "Versão do modelo que fez as previsões. All mostra separadamente as versões observadas.",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "laia-prometheus"
+        },
+        "query": "label_values(flight_monitor_label_coverage_ratio{job=\"flight-api\",mode=\"$mode\",window=\"$window\"}, version)",
+        "definition": "label_values(flight_monitor_label_coverage_ratio{job=\"flight-api\",mode=\"$mode\",window=\"$window\"}, version)",
+        "refresh": 2,
+        "sort": 1,
+        "includeAll": true,
+        "allValue": ".*",
+        "current": {
+          "text": "All",
+          "value": "$__all"
+        }
+      },
+      {
+        "name": "group",
+        "label": "Grupo",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "laia-prometheus"
+        },
+        "query": "label_values(flight_monitor_label_coverage_ratio{job=\"flight-api\",mode=\"$mode\",window=\"$window\",version=~\"${version:regex}\"}, group)",
+        "definition": "label_values(flight_monitor_label_coverage_ratio{job=\"flight-api\",mode=\"$mode\",window=\"$window\",version=~\"${version:regex}\"}, group)",
+        "refresh": 2,
+        "sort": 1,
+        "current": {
+          "text": "all",
+          "value": "all"
+        },
+        "description": "all é o total. origin/ identifica um aeroporto e carrier/ identifica uma companhia."
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "title": "Recolha da API",
+      "description": "Estado da última tentativa de recolha no fim do intervalo do dashboard. DOWN indica que o Prometheus falhou a leitura da API.",
+      "type": "stat",
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 6,
+        "h": 5
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "laia-prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "up{job=\"flight-api\"}",
+          "legendFormat": "Recolha",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "0": {
+                  "text": "DOWN",
+                  "color": "red"
+                },
+                "1": {
+                  "text": "UP",
+                  "color": "green"
+                }
+              }
+            }
+          ],
+          "noValue": "Sem recolha recente"
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "text": {
+          "titleSize": 14,
+          "valueSize": 30
+        }
+      }
+    },
+    {
+      "id": 9,
+      "title": "Última recolha bem-sucedida",
+      "description": "Hora UTC da última recolha bem-sucedida dentro do intervalo selecionado. Os gráficos conservam as amostras anteriores quando uma recolha falha.",
+      "type": "stat",
+      "gridPos": {
+        "x": 6,
+        "y": 0,
+        "w": 9,
+        "h": 5
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "laia-prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "max_over_time((timestamp(up{job=\"flight-api\"} == 1))[$__range:30s]) * 1000",
+          "legendFormat": "Recolha",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "time:DD/MM HH:mm:ss",
+          "noValue": "Sem recolha no intervalo"
+        },
+        "overrides": []
+      },
+      "options": {
+        "graphMode": "none",
+        "colorMode": "none",
+        "text": {
+          "titleSize": 14,
+          "valueSize": 30
+        }
+      }
+    },
+    {
+      "id": 3,
+      "title": "Data dos voos da janela",
+      "description": "Última data de voo observada no modo e na janela selecionados, dentro do intervalo visível. O eixo dos gráficos usa a hora de recolha.",
+      "type": "stat",
+      "gridPos": {
+        "x": 15,
+        "y": 0,
+        "w": 9,
+        "h": 5
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "laia-prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "last_over_time(flight_monitor_flight_day_timestamp_seconds{job=\"flight-api\",mode=\"$mode\",window=\"$window\"}[$__range]) * 1000",
+          "legendFormat": "Dia",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "time:YYYY-MM-DD",
+          "noValue": "Sem relatório no intervalo"
+        },
+        "overrides": []
+      },
+      "options": {
+        "graphMode": "none",
+        "colorMode": "none",
+        "text": {
+          "titleSize": 14,
+          "valueSize": 30
+        }
+      }
+    },
+    {
+      "id": 10,
+      "title": "Cobertura das labels",
+      "description": "Fração dos voos da janela atual que já têm uma label associada.",
+      "type": "stat",
+      "gridPos": {
+        "x": 0,
+        "y": 5,
+        "w": 8,
+        "h": 5
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "laia-prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "flight_monitor_label_coverage_ratio{job=\"flight-api\",mode=\"$mode\",window=\"$window\",version=~\"${version:regex}\",group=\"$group\"}",
+          "legendFormat": "v{{version}}",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "decimals": 1,
+          "noValue": "Sem medição atual"
+        },
+        "overrides": []
+      },
+      "options": {
+        "textMode": "value_and_name",
+        "graphMode": "none",
+        "colorMode": "none",
+        "text": {
+          "titleSize": 14,
+          "valueSize": 22
+        }
+      }
+    },
+    {
+      "id": 11,
+      "title": "F1 macro",
+      "description": "F1 das três classes, com o mesmo peso para cada classe, nos voos com labels associadas.",
+      "type": "stat",
+      "gridPos": {
+        "x": 8,
+        "y": 5,
+        "w": 8,
+        "h": 5
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "laia-prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "flight_monitor_f1_macro{job=\"flight-api\",mode=\"$mode\",window=\"$window\",version=~\"${version:regex}\",group=\"$group\"}",
+          "legendFormat": "v{{version}}",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "decimals": 3,
+          "noValue": "Sem medição atual"
+        },
+        "overrides": []
+      },
+      "options": {
+        "textMode": "value_and_name",
+        "graphMode": "none",
+        "colorMode": "none",
+        "text": {
+          "titleSize": 14,
+          "valueSize": 22
+        }
+      }
+    },
+    {
+      "id": 12,
+      "title": "Recall dos atrasos graves",
+      "description": "Fração dos atrasos graves reais identificados entre os voos avaliados. Requer pelo menos um atraso grave real.",
+      "type": "stat",
+      "gridPos": {
+        "x": 16,
+        "y": 5,
+        "w": 8,
+        "h": 5
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "laia-prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "flight_monitor_severe_recall_ratio{job=\"flight-api\",mode=\"$mode\",window=\"$window\",version=~\"${version:regex}\",group=\"$group\"}",
+          "legendFormat": "v{{version}}",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "decimals": 1,
+          "noValue": "Sem medição atual"
+        },
+        "overrides": []
+      },
+      "options": {
+        "textMode": "value_and_name",
+        "graphMode": "none",
+        "colorMode": "none",
+        "text": {
+          "titleSize": 14,
+          "valueSize": 22
+        }
+      }
+    },
+    {
+      "id": 4,
+      "title": "Evolução da cobertura",
+      "description": "Percentagem de previsões com resultado associado para o grupo selecionado. Quando duas versões têm o mesmo valor, as linhas sobrepõem-se. Passa o cursor para comparar as versões à mesma hora.",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 0,
+        "y": 10,
+        "w": 10,
+        "h": 7
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "laia-prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "flight_monitor_label_coverage_ratio{job=\"flight-api\",mode=\"$mode\",window=\"$window\",version=~\"${version:regex}\",group=\"$group\"}",
+          "legendFormat": "v{{version}}",
+          "instant": false,
+          "range": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "min": 0,
+          "max": 1
+        },
+        "overrides": []
+      },
+      "options": {
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      }
+    },
+    {
+      "id": 5,
+      "title": "Evolução do desempenho",
+      "description": "O F1 exige labels associadas. O recall exige pelo menos um atraso grave real no grupo. Passa o cursor para comparar os valores à mesma hora, mesmo quando as linhas coincidem.",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 10,
+        "y": 10,
+        "w": 14,
+        "h": 7
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "laia-prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "flight_monitor_f1_macro{job=\"flight-api\",mode=\"$mode\",window=\"$window\",version=~\"${version:regex}\",group=\"$group\"}",
+          "legendFormat": "F1 macro · v{{version}}",
+          "instant": false,
+          "range": true
+        },
+        {
+          "refId": "B",
+          "expr": "flight_monitor_severe_recall_ratio{job=\"flight-api\",mode=\"$mode\",window=\"$window\",version=~\"${version:regex}\",group=\"$group\"}",
+          "legendFormat": "Recall grave · v{{version}}",
+          "instant": false,
+          "range": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "min": 0,
+          "max": 1,
+          "decimals": 3
+        },
+        "overrides": []
+      },
+      "options": {
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      }
+    },
+    {
+      "id": 14,
+      "title": "Decisão de F1 · $group",
+      "description": "Uma linha por versão no fim do intervalo. Queda = F1 de referência − F1 atual. Uma queda positiva indica pior desempenho. O alerta dispara quando a queda atinge o limiar e há dados suficientes. Um travessão indica uma medição indisponível. Voos avaliados conta os resultados associados na janela atual.",
+      "type": "table",
+      "gridPos": {
+        "x": 0,
+        "y": 17,
+        "w": 24,
+        "h": 5
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "laia-prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "max by (version) (flight_monitor_f1_macro{job=\"flight-api\",mode=\"$mode\",window=\"$window\",version=~\"${version:regex}\",group=\"$group\"})",
+          "instant": true,
+          "range": false,
+          "format": "table"
+        },
+        {
+          "refId": "B",
+          "expr": "max by (version) (flight_monitor_f1_comparison{job=\"flight-api\",mode=\"$mode\",window=\"$window\",version=~\"${version:regex}\",group=\"$group\",measure=\"reference\"})",
+          "instant": true,
+          "range": false,
+          "format": "table"
+        },
+        {
+          "refId": "C",
+          "expr": "max by (version) (flight_monitor_f1_comparison{job=\"flight-api\",mode=\"$mode\",window=\"$window\",version=~\"${version:regex}\",group=\"$group\",measure=\"f1_drop\"})",
+          "instant": true,
+          "range": false,
+          "format": "table"
+        },
+        {
+          "refId": "D",
+          "expr": "max by (version) (flight_monitor_f1_comparison{job=\"flight-api\",mode=\"$mode\",window=\"$window\",version=~\"${version:regex}\",group=\"$group\",measure=\"f1_drop_limit\"})",
+          "instant": true,
+          "range": false,
+          "format": "table"
+        },
+        {
+          "refId": "E",
+          "expr": "max by (version, decision) (flight_monitor_evaluated_flights{job=\"flight-api\",mode=\"$mode\",window=\"$window\",version=~\"${version:regex}\",group=\"$group\"})",
+          "instant": true,
+          "range": false,
+          "format": "table"
+        }
+      ],
+      "transformations": [
+        {
+          "id": "joinByField",
+          "options": {
+            "byField": "version",
+            "mode": "outerTabular"
+          }
+        },
+        {
+          "id": "filterFieldsByName",
+          "options": {
+            "include": {
+              "names": [
+                "version",
+                "Value #A",
+                "Value #B",
+                "Value #C",
+                "Value #D",
+                "Value #E",
+                "decision"
+              ]
+            }
+          }
+        },
+        {
+          "id": "organize",
+          "options": {
+            "indexByName": {
+              "version": 0,
+              "Value #A": 1,
+              "Value #B": 2,
+              "Value #C": 3,
+              "Value #D": 4,
+              "Value #E": 5,
+              "decision": 6
+            },
+            "renameByName": {
+              "version": "Versão",
+              "Value #A": "F1 atual",
+              "Value #B": "F1 de referência",
+              "Value #C": "Queda",
+              "Value #D": "Limiar",
+              "Value #E": "Voos avaliados",
+              "decision": "Decisão"
+            }
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "decimals": 3,
+          "noValue": "—"
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Voos avaliados"
+            },
+            "properties": [
+              {
+                "id": "decimals",
+                "value": 0
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Decisão"
+            },
+            "properties": [
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "value",
+                    "options": {
+                      "alert": {
+                        "text": "Alerta · atingiu o limiar",
+                        "color": "red"
+                      },
+                      "no_alert": {
+                        "text": "Sem alerta · abaixo do limiar",
+                        "color": "green"
+                      },
+                      "missing_reference": {
+                        "text": "Sem referência histórica",
+                        "color": "gray"
+                      },
+                      "low_coverage": {
+                        "text": "Cobertura inferior a 90%",
+                        "color": "orange"
+                      },
+                      "too_few_labelled_flights": {
+                        "text": "Menos de 200 voos na janela ou na referência",
+                        "color": "orange"
+                      },
+                      "missing_class": {
+                        "text": "Falta uma classe na janela ou na referência",
+                        "color": "orange"
+                      },
+                      "insufficient_data": {
+                        "text": "Dados insuficientes",
+                        "color": "orange"
+                      }
+                    }
+                  }
+                ]
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "color-text"
+                }
+              },
+              {
+                "id": "custom.width",
+                "value": 325
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true
+      }
+    },
+    {
+      "id": 13,
+      "title": "Desempenho por companhia e origem",
+      "description": "Uma linha por grupo e versão, para o modo e dia selecionados. Seleciona o grupo para ver a decisão de F1 e os seus gráficos. O alerta de subgrupo exige queda de F1 ≥ 0,10 face à referência histórica, cobertura ≥ 90%, pelo menos 200 voos avaliados e as três classes reais na janela e na referência.",
+      "type": "table",
+      "gridPos": {
+        "x": 0,
+        "y": 22,
+        "w": 24,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "laia-prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "max by (version, group, state) (flight_monitor_alert_state{job=\"flight-api\",mode=\"$mode\",window=\"$window\",version=~\"${version:regex}\",kind=\"performance_drop\",group!=\"all\"})",
+          "instant": true,
+          "range": false,
+          "format": "table"
+        }
+      ],
+      "transformations": [
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true,
+              "Value": true
+            },
+            "indexByName": {
+              "state": 0,
+              "group": 1,
+              "version": 2
+            },
+            "renameByName": {
+              "state": "Estado",
+              "group": "Grupo",
+              "version": "Versão"
+            }
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "filterable": true
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Estado"
+            },
+            "properties": [
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "value",
+                    "options": {
+                      "alert": {
+                        "text": "Alerta",
+                        "color": "red"
+                      },
+                      "insufficient_data": {
+                        "text": "Dados insuficientes",
+                        "color": "orange"
+                      },
+                      "missing_reference": {
+                        "text": "Sem referência",
+                        "color": "gray"
+                      },
+                      "no_alert": {
+                        "text": "Sem alerta",
+                        "color": "green"
+                      }
+                    }
+                  }
+                ]
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "color-text"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Grupo"
+            },
+            "properties": [
+              {
+                "id": "links",
+                "value": [
+                  {
+                    "title": "Ver métricas deste grupo",
+                  "url": "/d/laia-flights?var-mode=${mode:percentencode}&var-window=${window:percentencode}&var-version=${__data.fields[\"Versão\"]}&var-group=${__value.raw}&from=${__from}&to=${__to}"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "sortBy": [
+          {
+            "displayName": "Estado",
+            "desc": false
+          }
+        ]
+      }
+    },
+    {
+      "id": 6,
+      "title": "PSI da distância · todos os voos das 20h45 às 23h59",
+      "description": "PSI das partidas previstas entre as 20h45 e as 23h59, para todas as origens e companhias. A linha tracejada marca o limiar de 0,03. A regra exige também 1 000 distâncias válidas.",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 0,
+        "y": 30,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "laia-prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "flight_monitor_distance_psi{job=\"flight-api\",mode=\"$mode\",window=\"$window\",version=~\"${version:regex}\"}",
+          "legendFormat": "PSI · v{{version}}",
+          "instant": false,
+          "range": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "min": 0,
+          "decimals": 4,
+          "custom": {
+            "thresholdsStyle": {
+              "mode": "dashed"
+            }
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "transparent",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 0.03
+              }
+            ]
+          },
+          "noValue": "Sem medição de PSI"
+        },
+        "overrides": []
+      },
+      "options": {
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        },
+        "legend": {
+          "showLegend": true,
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ]
+        }
+      }
+    },
+    {
+      "id": 7,
+      "title": "Estado atual dos alertas",
+      "description": "Estados da última recolha. O alerta de F1 usa o grupo selecionado. O de PSI refere-se ao conjunto de voos da janela.",
+      "type": "stat",
+      "gridPos": {
+        "x": 12,
+        "y": 30,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "laia-prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "flight_monitor_alert_state{job=\"flight-api\",mode=\"$mode\",window=\"$window\",version=~\"${version:regex}\",group=\"$group\",kind=\"performance_drop\"}",
+          "legendFormat": "F1 v{{version}} · {{state}}",
+          "instant": true,
+          "range": false
+        },
+        {
+          "refId": "B",
+          "expr": "flight_monitor_alert_state{job=\"flight-api\",mode=\"$mode\",window=\"$window\",version=~\"${version:regex}\",group=\"all\",kind=\"distance_drift\"}",
+          "legendFormat": "PSI v{{version}} · {{state}}",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "Sem avaliação atual"
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/ · alert$/"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "red"
+                }
+              },
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "value",
+                    "options": {
+                      "1": {
+                        "text": "Alerta",
+                        "color": "red"
+                      }
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/ · no_alert$/"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "green"
+                }
+              },
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "value",
+                    "options": {
+                      "1": {
+                        "text": "Sem alerta",
+                        "color": "green"
+                      }
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/ · insufficient_data$/"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "orange"
+                }
+              },
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "value",
+                    "options": {
+                      "1": {
+                        "text": "Dados insuficientes",
+                        "color": "orange"
+                      }
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/ · missing_reference$/"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "orange"
+                }
+              },
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "value",
+                    "options": {
+                      "1": {
+                        "text": "Sem referência",
+                        "color": "orange"
+                      }
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/ · missing_distance_reference$/"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "orange"
+                }
+              },
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "value",
+                    "options": {
+                      "1": {
+                        "text": "Sem referência",
+                        "color": "orange"
+                      }
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/ · not_evaluated$/"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "gray"
+                }
+              },
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "value",
+                    "options": {
+                      "1": {
+                        "text": "Por avaliar",
+                        "color": "gray"
+                      }
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byFrameRefID",
+              "options": "A"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "F1 · v${__field.labels.version}"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byFrameRefID",
+              "options": "B"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "PSI · v${__field.labels.version}"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "textMode": "value_and_name",
+        "graphMode": "none",
+        "colorMode": "value",
+        "text": {
+          "titleSize": 14,
+          "valueSize": 17
+        }
+      }
+    },
+    {
+      "id": 8,
+      "title": "Alertas nas entradas · todas as origens e companhias",
+      "description": "Variação da distribuição de origem, companhia e intervalo de distância. O monitor pode não emitir alerta se faltarem dados ou referência.",
+      "type": "stat",
+      "gridPos": {
+        "x": 0,
+        "y": 38,
+        "w": 24,
+        "h": 5
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "laia-prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "flight_monitor_input_drift_alert{job=\"flight-api\",mode=\"$mode\",window=\"$window\",version=~\"${version:regex}\"}",
+          "legendFormat": "{{feature}} · v{{version}}",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "0": {
+                  "text": "Sem alerta emitido",
+                  "color": "gray"
+                },
+                "1": {
+                  "text": "Alerta",
+                  "color": "orange"
+                }
+              }
+            }
+          ],
+          "noValue": "Sem avaliação atual"
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^origin · /"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Origem · v${__field.labels.version}"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^carrier · /"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Companhia · v${__field.labels.version}"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^distance_band · /"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Faixa de distância · v${__field.labels.version}"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "textMode": "value_and_name",
+        "graphMode": "none",
+        "colorMode": "value",
+        "text": {
+          "titleSize": 14,
+          "valueSize": 17
+        }
+      }
+    },
+    {
+      "id": 2,
+      "title": "Pedidos à API · diagnóstico",
+      "description": "Contagem acumulada desde o arranque da API, por rota e código HTTP. Abrange os dois modos.",
+      "type": "timeseries",
+      "gridPos": {
+        "x": 0,
+        "y": 43,
+        "w": 24,
+        "h": 5
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "laia-prometheus"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "flight_api_request_seconds_count{job=\"flight-api\"}",
+          "legendFormat": "{{route}} · HTTP {{status}}",
+          "instant": false,
+          "range": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {}
+    }
+  ]
+}
