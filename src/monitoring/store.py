@@ -1,4 +1,5 @@
 """Transactional event journal. Predictions are immutable and labels may arrive later."""
+
 import hashlib
 import json
 import sqlite3
@@ -10,14 +11,25 @@ from pathlib import Path
 from src.monitoring.matching import reconcile
 
 
+def _serialize_event(body):
+    return json.dumps(body, separators=(',', ':'), sort_keys=True, ensure_ascii=False)
+
+
+def _stored_round_id(round_id):
+    return '' if round_id is None else str(round_id)
+
+
 def event_digest(kind, body, payload):
+    """Hash the event fields used to recognise a retry."""
     if kind == 'prediction' and 'inputs_sha256' in body:
-        # The input hash covers the original distance and departure time.
-        # Keep the same identity as rows saved before these fields were added.
-        rows = [{key: value for key, value in row.items()
-            if key not in ('distance_miles', 'departure_hhmm', 'raw')}  # <-- add 'raw'
-        for row in body['rows']]
-        payload = json.dumps({**body, 'rows': rows}, separators=(',', ':'), sort_keys=True, ensure_ascii=False)
+        # The input hash covers the raw flight fields. Skip the fields added
+        # later so retries still match older journal entries.
+        excluded_fields = ('distance_miles', 'departure_hhmm', 'raw')
+        digest_rows = [
+            {key: value for key, value in row.items() if key not in excluded_fields}
+            for row in body['rows']
+        ]
+        payload = _serialize_event({**body, 'rows': digest_rows})
     return hashlib.sha256(payload.encode()).hexdigest()
 
 
@@ -44,41 +56,52 @@ class Journal:
 
     def append(self, kind, request, body):
         """Identical retries share a digest. Different deliveries are kept."""
-        payload = json.dumps(body, separators=(',', ':'), sort_keys=True, ensure_ascii=False)
+        payload = _serialize_event(body)
         digest = event_digest(kind, body, payload)
         received = datetime.now(timezone.utc).isoformat()
         round_id = getattr(request, 'round_id', None)
-        # Without a request ID we can track the event, but cannot pair it safely.
-        request_id = request.request_id or uuid.uuid4().hex
+        # A generated ID lets us store the event. Matching needs a supplied ID.
+        request_id = request.request_id
+        stored_request_id = request_id or uuid.uuid4().hex
         with closing(self.connect()) as db, db:
-            db.execute("""INSERT INTO events
+            db.execute("""
+                INSERT INTO events
                 (mode, round_id, request_id, identifiable, kind, digest, received, body)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING""", (
-                request.mode or 'unknown', str(round_id) if round_id is not None else '',
-                request_id, bool(request.request_id), kind, digest, received, payload))
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT DO NOTHING
+            """, (
+                request.mode or 'unknown',
+                _stored_round_id(round_id),
+                stored_request_id,
+                bool(request_id),
+                kind,
+                digest,
+                received,
+                payload,
+            ))
 
 
 def read_batch(db, mode, request_id, *, round_id=None, identifiable=True, ordered=True):
     """Read a stored prediction and match only feedback from the same request."""
     events = db.execute("""
         SELECT kind, body, received FROM events
-        WHERE mode=? AND round_id=? AND identifiable=? AND request_id=?
+        WHERE mode = ? AND round_id = ? AND identifiable = ? AND request_id = ?
         ORDER BY received, digest
-    """, (mode, str(round_id) if round_id is not None else '', identifiable, request_id))
+    """, (mode, _stored_round_id(round_id), identifiable, request_id))
     predictions = []
-    deliveries = []
+    label_deliveries = []
     for kind, body, received in events:
         if kind == 'prediction':
             predictions.append((json.loads(body), received))
         elif kind == 'labels':
-            deliveries.append(json.loads(body))
+            label_deliveries.append(json.loads(body))
 
     if not predictions:
         raise LookupError(f'No stored prediction for {request_id}')
-    prediction, received = predictions[0]
+    prediction, first_received = predictions[0]
     if len(predictions) > 1:
-        return prediction, received, {}, 'conflicting_predictions'
+        return prediction, first_received, {}, 'conflicting_predictions'
     if not identifiable:
-        return prediction, received, {}, 'missing_request_id'
-    matches, status = reconcile(prediction['rows'], deliveries, ordered)
-    return prediction, received, matches, status
+        return prediction, first_received, {}, 'missing_request_id'
+    matches, status = reconcile(prediction['rows'], label_deliveries, ordered)
+    return prediction, first_received, matches, status

@@ -1,12 +1,4 @@
-"""Request and response contracts for the /classify and /labels endpoints.
-
-The schema is deliberately permissive INSIDE each instance: the scoring
-service may send nulls, omit fields or add fields we do not use, and a
-single bad instance must never reject the whole batch. Missing or invalid
-values are imputed in the API layer before prediction. The outer envelope,
-however, requires ``instances``: a request without that key is a malformed
-contract, not a batch of zero flights, and is rejected with a 422.
-"""
+"""Request and response models for flight classification and feedback."""
 
 from typing import Any, Literal
 
@@ -16,10 +8,10 @@ DelayCategory = Literal['on_time', 'moderate_delay', 'severe_delay']
 
 
 class FlightInstance(BaseModel):
-    """One flight as sent by the leaderboard, with original BTS field names.
+    """A flight from the leaderboard with the original BTS field names.
 
-    Fields are declared only to document what the model consumes; all are
-    optional and untyped so no value can ever fail validation.
+    Fields can contain any value and default to `None` when omitted.
+    The API cleans values before prediction and keeps extra fields for monitoring.
     """
 
     model_config = ConfigDict(extra='allow')
@@ -36,11 +28,7 @@ class FlightInstance(BaseModel):
 
 
 class ClassifyRequest(BaseModel):
-    """A batch of flights to classify, as sent by the leaderboard.
-
-    ``instances`` is required. An empty list is accepted (returns an empty
-    classifications list); a missing key is rejected with HTTP 422.
-    """
+    """A classification request with a required `instances` list that can be empty."""
 
     model_config = ConfigDict(extra='allow')
 
@@ -56,10 +44,9 @@ class ClassifyResponse(BaseModel):
 
 
 class LabelsRequest(BaseModel):
-    """True outcomes delivered by the leaderboard after scoring.
+    """Observed outcomes sent by the leaderboard after prediction.
 
-    Accepts any shape; the endpoint only needs to acknowledge it with HTTP 200
-    and keep it (by mode) for monitoring and drift detection.
+    `labels` can be a list or null. `outcomes` can have any shape.
     """
 
     model_config = ConfigDict(extra='allow')

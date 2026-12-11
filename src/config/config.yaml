@@ -1,5 +1,4 @@
-# Training, features and MLflow for the flight delay severity model.
-# Sampling preserves observed class proportions per partition.
+# Settings for training the flight delay model.
 
 mlflow:
   tracking_uri: http://10.17.0.238:5000
@@ -8,19 +7,21 @@ mlflow:
 
 data:
   processed_path: src/data/processed/cleaned_flights_data.csv
-  continuous_training_path: null   # optional CT increment, merged only into the production refit
-  # 2M total with 60/20/20 split across the temporal partitions.
-  # Train: 2022 Jan-Sep. Validation: 2022 Oct-Dec. Test: 2023.
+  # Optional CSV with new labelled flights, used only to refit the production model.
+  continuous_training_path: null
+  # Target rows per split, keeping roughly the same mix of delay classes.
   sample_size: 1200000
   validation_sample_size: 400000
   test_sample_size: 400000
   train_year: 2022
   test_year: 2023
+  # Validation starts in this month of train_year. The earlier months are used for training.
   validation_start_month: 10
   random_seed: 42
   chunksize: 200000
 
 features:
+  # Map field names from the BTS records to column names in the training dataset.
   bts_to_eda_mapping:
     OP_CARRIER_AIRLINE_ID: AIRLINE_ID
     ORIGIN: ORIGIN_AIRPORT
@@ -69,9 +70,8 @@ features:
 models:
   random_forest:
     type: RandomForestClassifier
-    # Focused grid from last night's winners: {1,3,6} class_weight was the
-    # clear best (val f1 ~0.390). We try both min_samples_leaf values to
-    # confirm which one deserves production. 1 x 1 x 1 x 2 x 1 x 1 = 2 configs.
+    # Keep the class weights that gave the best validation F1 (about 0.39).
+    # Compare two values for min_samples_leaf.
     param_grid:
       n_estimators: [300]
       max_depth: [25]
@@ -86,7 +86,11 @@ training:
     - random_forest
   primary_metric: f1_macro
   output_dir: artifacts/training
+  # Refit on a sample from the full training year before scoring on the test year.
   refit_on_full_train_year: true
+  # Fit the production model on a sample from both years.
   refit_on_train_and_test: true
-  refit_full_sample_size: 700000   # era 1500000
+  # Target size of the production sample before adding the optional CSV.
+  refit_full_sample_size: 700000
+  # The validation score must beat the dummy model by more than this amount.
   minimum_improvement_over_dummy: 0.0
