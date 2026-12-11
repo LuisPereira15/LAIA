@@ -114,3 +114,11 @@ jobs:
       - name: Stop serving container
         if: always()
         run: docker rm -f "$SERVING_CONTAINER" 2>/dev/null || true
+
+      # Reclaim build cache, dangling images and stopped containers after every run.
+      - name: Clean up Docker build cache and dangling images
+        if: always()
+        run: |
+          docker builder prune -f
+          docker image prune -f
+          docker container prune -f

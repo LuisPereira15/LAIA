@@ -69,5 +69,6 @@ def prediction_batch(instances, predictions, fallbacks, imputations, version):
             'prediction': label,
             'fallback': fallback,
             'imputed': missing,
+            'raw': raw,
         })
     return {'version': str(version), 'rows': rows, 'inputs_sha256': fingerprint.hexdigest()}
