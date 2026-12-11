@@ -7,26 +7,45 @@ These tests pin that behaviour down.
 
 import os
 
-# The API settings are created when src.api.main is imported.
-# Unit tests provide local values so they do not depend on a real deployment.
+# The API settings are created when src.api.main is imported. Set local
+# defaults first so the import does not depend on a real deployment.
 os.environ.setdefault("MLFLOW_TRACKING_URI", "http://mlflow.test:5000")
 os.environ.setdefault("MLFLOW_MODEL_NAME", "flight-delay-classifier")
 os.environ.setdefault("MODEL_ALIAS", "staging")
 os.environ.setdefault("API_MAX_INSTANCES", "100")
 os.environ.setdefault("API_BATCH_SIZE", "2")
 
+import sqlite3
+from contextlib import closing
+from dataclasses import replace
+from unittest.mock import Mock
+
 import numpy as np
 import pytest
 from fastapi.testclient import TestClient
+from prometheus_client.parser import text_string_to_metric_families
 
+from src.api import main
 from src.api.main import FALLBACK_LABEL, app
 from src.api.settings import settings
+from src.monitoring.daily_report import report_flight_day
+from src.monitoring.drift import distance_baseline
+from src.monitoring.json_io import write_json
+from src.monitoring.report import daily_snapshot
+from src.monitoring.store import Journal, read_batch
 
 VALID_LABELS = {"on_time", "moderate_delay", "severe_delay"}
 
 
+# ============================================================ test doubles
+
+
 class FakeModel:
-    """Small deterministic model used only by the API unit tests."""
+    """Deterministic model used by the API unit tests.
+
+    Picks the label from the first flight's ORIGIN, defaulting to on_time
+    so unknown airports never surprise the caller.
+    """
 
     def predict(self, frame):
         predictions_by_origin = {
@@ -37,6 +56,9 @@ class FakeModel:
         return np.array(
             [predictions_by_origin.get(origin, "on_time") for origin in frame["ORIGIN"]]
         )
+
+
+# ============================================================ fixtures
 
 
 @pytest.fixture(autouse=True)
@@ -66,6 +88,16 @@ def valid_instance():
     }
 
 
+def _attach_journal(tmp_path, monkeypatch) -> Journal:
+    """Install a fresh Journal on app.state and return it."""
+    journal = Journal(tmp_path / "events.sqlite")
+    monkeypatch.setattr(app.state, "journal", journal, raising=False)
+    return journal
+
+
+# ============================================================ /health
+
+
 def test_health_reports_served_model(client):
     response = client.get("/health")
 
@@ -76,6 +108,9 @@ def test_health_reports_served_model(client):
         "alias": settings.model_alias,
         "version": "7",
     }
+
+
+# ============================================================ /classify: contract
 
 
 def test_classify_returns_one_prediction_per_instance_in_order(client, valid_instance):
@@ -131,6 +166,9 @@ def test_classify_missing_instances_key_is_rejected(client):
     assert "detail" in body
     # The error names the missing field so the caller can fix the payload.
     assert any(err.get("loc", [])[-1] == "instances" for err in body["detail"])
+
+
+# ============================================================ /classify: robustness
 
 
 def test_classify_imputes_invalid_distance(client, valid_instance):
@@ -198,6 +236,9 @@ def test_classify_falls_back_when_model_fails(client, valid_instance):
     assert response.json() == {"classifications": [FALLBACK_LABEL]}
 
 
+# ============================================================ /labels
+
+
 def test_labels_accepts_outcomes_and_returns_200(client):
     payload = {
         "request_id": "r-1",
@@ -219,222 +260,253 @@ def test_labels_accepts_minimal_payload(client):
     assert response.json()["status"] == "ok"
 
 
-def test_three_flights_in_sqlite(client, valid_instance, tmp_path, monkeypatch):
-    from contextlib import closing
-    from src.monitoring.store import Journal, read_batch
+# ============================================================ journal + monitoring
 
-    path = tmp_path / 'events.sqlite'
-    monkeypatch.setattr(app.state, 'journal', Journal(path), raising=False)
-    batch = {'mode': 'sandbox', 'request_id': 'example'}
-    flights = [valid_instance | {'ORIGIN': origin} for origin in ('ATL', 'JFK', 'ORD')]
-    response = client.post('/classify', json={**batch, 'instances': flights})
+
+def test_three_flights_in_sqlite(client, valid_instance, tmp_path, monkeypatch):
+    path = tmp_path / "events.sqlite"
+    _attach_journal(tmp_path, monkeypatch)
+    batch = {"mode": "sandbox", "request_id": "example"}
+    flights = [valid_instance | {"ORIGIN": origin} for origin in ("ATL", "JFK", "ORD")]
+    response = client.post("/classify", json={**batch, "instances": flights})
     assert response.status_code == 200
-    predictions = response.json()['classifications']
-    assert predictions == ['on_time', 'moderate_delay', 'severe_delay']
+    predictions = response.json()["classifications"]
+    assert predictions == ["on_time", "moderate_delay", "severe_delay"]
 
     # Reopen the file and switch model version before feedback arrives.
     app.state.journal = Journal(path)
-    monkeypatch.setattr(app.state, 'model_version', '8')
+    monkeypatch.setattr(app.state, "model_version", "8")
 
     def check_size(step, size, expected_status):
         with closing(app.state.journal.connect()) as db:
             saved, _, matches, status = read_batch(db, **batch)
-        assert saved['version'] == '7'
-        assert [row['prediction'] for row in saved['rows']] == predictions
-        assert [row['origin'] for row in saved['rows']] == ['ATL', 'JFK', 'ORD']
-        assert [row['flight_day'] for row in saved['rows']] == [valid_instance['FL_DATE']] * 3
+        assert saved["version"] == "7"
+        assert [row["prediction"] for row in saved["rows"]] == predictions
+        assert [row["origin"] for row in saved["rows"]] == ["ATL", "JFK", "ORD"]
+        assert [row["flight_day"] for row in saved["rows"]] == [valid_instance["FL_DATE"]] * 3
         assert len(matches) == size
         assert status == expected_status
-        print(f'{step} -> sandbox {size}/3 ({status})')
+        print(f"{step} -> sandbox {size}/3 ({status})")
         return matches
 
     def deliver(mode, labels):
-        feedback = {**batch, 'mode': mode, 'labels': labels}
-        assert client.post('/labels', json=feedback).status_code == 200
+        feedback = {**batch, "mode": mode, "labels": labels}
+        assert client.post("/labels", json=feedback).status_code == 200
 
-    check_size('1. SQLite reaberto, previsões da versão 7', 0, 'pending')
-    deliver('live', predictions)
-    check_size('2. Labels live com o mesmo request_id', 0, 'pending')
-    deliver('sandbox', ['on_time', 'moderate_delay'])
-    check_size('3. Entrega incompleta', 0, 'unverified')
-    actual = ['on_time', 'severe_delay', 'moderate_delay']
-    deliver('sandbox', actual)
-    matches = check_size('4. Entrega completa', 3, 'matched')
+    check_size("1. SQLite reopened, predictions from version 7", 0, "pending")
+    deliver("live", predictions)
+    check_size("2. Live labels with the same request_id", 0, "pending")
+    deliver("sandbox", ["on_time", "moderate_delay"])
+    check_size("3. Incomplete delivery", 0, "unverified")
+    actual = ["on_time", "severe_delay", "moderate_delay"]
+    deliver("sandbox", actual)
+    matches = check_size("4. Complete delivery", 3, "matched")
     assert matches == dict(enumerate(actual))
-    deliver('sandbox', actual)
-    assert check_size('5. Entrega repetida', 3, 'matched') == matches
+    deliver("sandbox", actual)
+    assert check_size("5. Repeated delivery", 3, "matched") == matches
 
     with closing(app.state.journal.connect()) as db:
-        count, = db.execute("SELECT COUNT(*) FROM events WHERE mode='sandbox' AND kind='labels'").fetchone()
+        count, = db.execute(
+            "SELECT COUNT(*) FROM events WHERE mode='sandbox' AND kind='labels'"
+        ).fetchone()
         assert count == 2  # Incomplete and complete. The retry added no row.
     for i, flight in enumerate(flights):
-        print(f"{flight['ORIGIN']} | previsão {predictions[i]} | real {matches[i]}")
+        print(f"{flight['ORIGIN']} | prediction {predictions[i]} | actual {matches[i]}")
 
 
-def test_storage_failure_keeps_predictions_but_requests_label_retry(client, valid_instance, tmp_path, monkeypatch):
-    import sqlite3
-    from src.monitoring.store import Journal
-
-    journal = Journal(tmp_path / 'events.sqlite')
-    monkeypatch.setattr(app.state, 'journal', journal, raising=False)
+def test_storage_failure_keeps_predictions_but_requests_label_retry(
+    client, valid_instance, tmp_path, monkeypatch
+):
+    journal = _attach_journal(tmp_path, monkeypatch)
 
     def fail_write(*args):
-        raise sqlite3.OperationalError('Storage unavailable')
+        raise sqlite3.OperationalError("Storage unavailable")
 
-    monkeypatch.setattr(journal, 'append', fail_write)
-    response = client.post('/classify', json={'instances': [valid_instance]})
+    monkeypatch.setattr(journal, "append", fail_write)
+    response = client.post("/classify", json={"instances": [valid_instance]})
     assert response.status_code == 200
-    assert response.json()['classifications'] == ['on_time']
-    assert client.post('/labels', json={'labels': ['on_time']}).status_code == 503
+    assert response.json()["classifications"] == ["on_time"]
+    assert client.post("/labels", json={"labels": ["on_time"]}).status_code == 503
 
 
-def test_monitoring_follows_two_flights_across_restart(client, valid_instance, tmp_path, monkeypatch):
-    from contextlib import closing
-    from src.monitoring.store import Journal
-    from src.monitoring.daily_report import report_flight_day
-
-    path = tmp_path / 'events.sqlite'
-    monkeypatch.setattr(app.state, 'journal', Journal(path), raising=False)
-    batch = {'mode': 'sandbox', 'request_id': 'r1'}
-    flights = [valid_instance, valid_instance | {'ORIGIN': 'JFK', 'DISTANCE': None}]
-    feedback = {'labels': ['on_time', 'severe_delay'],
-                'outcomes': [{'ARR_DELAY': -11.0}, {'ARR_DELAY': 88.0}]}
+def test_monitoring_follows_two_flights_across_restart(
+    client, valid_instance, tmp_path, monkeypatch
+):
+    path = tmp_path / "events.sqlite"
+    _attach_journal(tmp_path, monkeypatch)
+    batch = {"mode": "sandbox", "request_id": "r1"}
+    flights = [valid_instance, valid_instance | {"ORIGIN": "JFK", "DISTANCE": None}]
+    feedback = {
+        "labels": ["on_time", "severe_delay"],
+        "outcomes": [{"ARR_DELAY": -11.0}, {"ARR_DELAY": 88.0}],
+    }
 
     def summary():
         with closing(Journal(path).connect()) as db:
-            return report_flight_day(db, 'sandbox', valid_instance['FL_DATE'])['versions']['7']
+            return report_flight_day(db, "sandbox", valid_instance["FL_DATE"])["versions"]["7"]
 
     for _ in range(2):
-        response = client.post('/classify', json={**batch, 'instances': flights})
-        assert response.json()['classifications'] == ['on_time', 'moderate_delay']
-    print('1. /classify (ATL, JFK) ->', response.json()['classifications'])
-    before = summary()['groups']['all']
-    print(f"   Antes de /labels: {before['matched']}/{before['flights']} voos com resultado real.")
-    assert before['coverage'] == 0
+        response = client.post("/classify", json={**batch, "instances": flights})
+        assert response.json()["classifications"] == ["on_time", "moderate_delay"]
+    print("1. /classify (ATL, JFK) ->", response.json()["classifications"])
+    before = summary()["groups"]["all"]
+    print(f"   Before /labels: {before['matched']}/{before['flights']} flights with real outcome.")
+    assert before["coverage"] == 0
     app.state.journal = Journal(path)
-    client.post('/labels', json={**batch, 'mode': 'live', **feedback})
-    assert summary()['groups']['all']['f1_macro'] is None
-    app.state.model_version = '8'
+    client.post("/labels", json={**batch, "mode": "live", **feedback})
+    assert summary()["groups"]["all"]["f1_macro"] is None
+    app.state.model_version = "8"
     for delivery in (1, 2):
-        assert client.post('/labels', json={**batch, **feedback}).status_code == 200
-        group = summary()['groups']['all']
-        correct = sum(row[i] for i, row in enumerate(group['matrix']))
-        print(f"   Entrega {delivery} de /labels {feedback['labels']}: "
-              f"{group['matched']}/{group['flights']} voos avaliados, {correct} acerto(s).")
+        assert client.post("/labels", json={**batch, **feedback}).status_code == 200
+        group = summary()["groups"]["all"]
+        correct = sum(row[i] for i, row in enumerate(group["matrix"]))
+        print(
+            f"   Delivery {delivery} of /labels {feedback['labels']}: "
+            f"{group['matched']}/{group['flights']} flights evaluated, {correct} correct."
+        )
     result = summary()
-    assert result['groups']['all']['matched'] == result['groups']['all']['flights'] == 2
-    assert result['groups']['origin/JFK']['matrix'][2][1] == 1
-    assert result['groups']['origin/JFK']['severe_recall'] == 0
-    assert result['groups']['origin/ATL']['severe_recall'] is None
-    assert result['imputations'] == {'DISTANCE': 1}
+    assert result["groups"]["all"]["matched"] == result["groups"]["all"]["flights"] == 2
+    assert result["groups"]["origin/JFK"]["matrix"][2][1] == 1
+    assert result["groups"]["origin/JFK"]["severe_recall"] == 0
+    assert result["groups"]["origin/ATL"]["severe_recall"] is None
+    assert result["imputations"] == {"DISTANCE": 1}
+
+
+# ============================================================ /metrics + daily reports
 
 
 @pytest.fixture
 def monitoring_client(tmp_path, monkeypatch):
     """Start the API with a temporary journal and a local model for HTTP tests."""
-    from dataclasses import replace
-    from unittest.mock import Mock
-
-    from src.api import main
-
-    monkeypatch.setattr(main, 'settings', replace(settings, monitor_db=str(tmp_path / 'events.sqlite')))
+    monkeypatch.setattr(
+        main, "settings", replace(settings, monitor_db=str(tmp_path / "events.sqlite"))
+    )
     registry = Mock()
-    registry.get_model_version_by_alias.return_value.version = '7'
-    monkeypatch.setattr(main, 'MlflowClient', lambda: registry)
-    monkeypatch.setattr(main.mlflow, 'set_tracking_uri', lambda _: None)
-    monkeypatch.setattr(main.mlflow.sklearn, 'load_model', lambda _: FakeModel())
-    monkeypatch.setattr(app.state, 'journal', None, raising=False)
+    registry.get_model_version_by_alias.return_value.version = "7"
+    monkeypatch.setattr(main, "MlflowClient", lambda: registry)
+    monkeypatch.setattr(main.mlflow, "set_tracking_uri", lambda _: None)
+    monkeypatch.setattr(main.mlflow.sklearn, "load_model", lambda _: FakeModel())
+    monkeypatch.setattr(app.state, "journal", None, raising=False)
     with TestClient(app) as client:
         yield client
 
 
 def test_daily_reports_on_metrics(monitoring_client, valid_instance, tmp_path):
-    from contextlib import closing
-    from prometheus_client.parser import text_string_to_metric_families
-    from src.monitoring.drift import distance_baseline
-    from src.monitoring.json_io import write_json
-    from src.monitoring.report import daily_snapshot
-
     client = monitoring_client
-    day = valid_instance['FL_DATE']
+    day = valid_instance["FL_DATE"]
     flights = [
-        valid_instance | {'ORIGIN': origin, 'CRS_DEP_TIME': 2100} for origin in ('ATL', 'JFK', 'ORD')
+        valid_instance | {"ORIGIN": origin, "CRS_DEP_TIME": 2100}
+        for origin in ("ATL", "JFK", "ORD")
     ]
-    batch = {'request_id': 'same-id', 'instances': flights * 334}  # 1002 late departures
-    write_json(tmp_path / 'distance-reference-7.json', {
-        'version': '7', 'late_distance_baseline': distance_baseline([100, 2000]),
-    })
+    batch = {"request_id": "same-id", "instances": flights * 334}  # 1002 late departures
+    write_json(
+        tmp_path / "distance-reference-7.json",
+        {"version": "7", "late_distance_baseline": distance_baseline([100, 2000])},
+    )
 
     def refresh(mode, flight_day):
         with closing(app.state.journal.connect()) as db:
-            report = daily_snapshot(db, mode, flight_day, ordered=True, directory=tmp_path, trial_late_alert=True)
-        write_json(tmp_path / 'flight-days' / mode / f'{flight_day}.json', report)
+            report = daily_snapshot(
+                db, mode, flight_day, ordered=True, directory=tmp_path, trial_late_alert=True
+            )
+        write_json(tmp_path / "flight-days" / mode / f"{flight_day}.json", report)
 
     def scrape():
-        response = client.get('/metrics/')
+        response = client.get("/metrics/")
         assert response.status_code == 200
-        assert 'flight_api_request_seconds' in response.text
-        return [s for metric in text_string_to_metric_families(response.text) for s in metric.samples]
+        assert "flight_api_request_seconds" in response.text
+        return [
+            s
+            for metric in text_string_to_metric_families(response.text)
+            for s in metric.samples
+        ]
 
-    def value(samples, name, mode, window='latest', **labels):
-        expected = dict(mode=mode, window=window, version='7', **labels)
+    def value(samples, name, mode, window="latest", **labels):
+        expected = dict(mode=mode, window=window, version="7", **labels)
         for sample in samples:
-            if sample.name == 'flight_monitor_' + name and sample.labels == expected:
+            if sample.name == "flight_monitor_" + name and sample.labels == expected:
                 return sample.value
         return None
 
-    assert value(scrape(), 'label_coverage_ratio', 'live', group='all') is None
-    for mode in ('sandbox', 'live'):
-        assert client.post('/classify', json={**batch, 'mode': mode}).is_success
-    labels = {'request_id': 'same-id', 'labels': ['on_time', 'moderate_delay', 'severe_delay'] * 334}
-    assert client.post('/labels', json={**labels, 'mode': 'sandbox'}).is_success
-    for mode in ('sandbox', 'live'):
+    # Phase 1: no baseline yet -- PSI alert fires, f1_comparison stays None.
+    assert value(scrape(), "label_coverage_ratio", "live", group="all") is None
+    for mode in ("sandbox", "live"):
+        assert client.post("/classify", json={**batch, "mode": mode}).is_success
+    labels = {
+        "request_id": "same-id",
+        "labels": ["on_time", "moderate_delay", "severe_delay"] * 334,
+    }
+    assert client.post("/labels", json={**labels, "mode": "sandbox"}).is_success
+    for mode in ("sandbox", "live"):
         refresh(mode, day)
     samples = scrape()
-    assert value(samples, 'label_coverage_ratio', 'sandbox', group='all') == 1
-    assert value(samples, 'f1_macro', 'sandbox', group='all') == 1
-    assert value(samples, 'severe_recall_ratio', 'sandbox', group='origin/ORD') == 1
-    assert value(samples, 'label_coverage_ratio', 'live', group='all') == 0
-    assert value(samples, 'f1_macro', 'live', group='all') is None
-    assert value(samples, 'severe_recall_ratio', 'live', group='all') is None
-    assert value(samples, 'distance_psi', 'live') > 0
-    assert value(samples, 'alert_state', 'live', kind='distance_drift', group='all', state='alert') == 1
-    assert value(samples, 'alert_state', 'live', kind='performance_drop', group='all', state='missing_reference') == 1
-    assert value(samples, 'evaluated_flights', 'live', group='all', decision='missing_reference') == 0
-    assert value(samples, 'f1_comparison', 'live', group='all', measure='reference') is None
-    assert value(samples, 'input_drift_alert', 'live', feature='origin') == 0
-    print('Mesmo request_id: sandbox tem cobertura 100% e F1 1. Em live a cobertura é 0% e o alerta de PSI já está ativo.')
+    assert value(samples, "label_coverage_ratio", "sandbox", group="all") == 1
+    assert value(samples, "f1_macro", "sandbox", group="all") == 1
+    assert value(samples, "severe_recall_ratio", "sandbox", group="origin/ORD") == 1
+    assert value(samples, "label_coverage_ratio", "live", group="all") == 0
+    assert value(samples, "f1_macro", "live", group="all") is None
+    assert value(samples, "severe_recall_ratio", "live", group="all") is None
+    assert value(samples, "distance_psi", "live") > 0
+    assert value(samples, "alert_state", "live", kind="distance_drift", group="all", state="alert") == 1
+    assert value(samples, "alert_state", "live", kind="performance_drop", group="all", state="missing_reference") == 1
+    assert value(samples, "evaluated_flights", "live", group="all", decision="missing_reference") == 0
+    assert value(samples, "f1_comparison", "live", group="all", measure="reference") is None
+    assert value(samples, "input_drift_alert", "live", feature="origin") == 0
+    print(
+        "Same request_id: sandbox has 100% coverage and F1 of 1. "
+        "Live has 0% coverage and the PSI alert is already active."
+    )
 
-    # Use the fully labelled sandbox batch as a known baseline for this test.
+    # Phase 2: use the fully labelled sandbox batch as a known baseline.
     with closing(app.state.journal.connect()) as db:
-        baseline = daily_snapshot(db, 'sandbox', day, True, tmp_path, False)['versions']['7']
-    write_json(tmp_path / 'reference-7.json', {
-        'version': '7', 'classes': baseline['classes'], 'inputs': baseline['inputs'], 'groups': baseline['groups'],
-    })
-    for mode in ('sandbox', 'live'):
+        baseline = daily_snapshot(db, "sandbox", day, True, tmp_path, False)["versions"]["7"]
+    write_json(
+        tmp_path / "reference-7.json",
+        {
+            "version": "7",
+            "classes": baseline["classes"],
+            "inputs": baseline["inputs"],
+            "groups": baseline["groups"],
+        },
+    )
+    for mode in ("sandbox", "live"):
         refresh(mode, day)
     samples = scrape()
-    assert value(samples, 'f1_comparison', 'sandbox', group='all', measure='reference') == 1
-    assert value(samples, 'f1_comparison', 'sandbox', group='all', measure='f1_drop') == 0
-    assert value(samples, 'f1_comparison', 'sandbox', group='all', measure='f1_drop_limit') == 0.05
-    assert value(samples, 'evaluated_flights', 'sandbox', group='all', decision='no_alert') == 1002
-    assert value(samples, 'f1_comparison', 'live', group='origin/ATL', measure='f1_drop_limit') == 0.10
-    assert value(samples, 'f1_comparison', 'live', group='all', measure='f1_drop') is None
-    assert value(samples, 'evaluated_flights', 'live', group='all', decision='low_coverage') == 0
+    assert value(samples, "f1_comparison", "sandbox", group="all", measure="reference") == 1
+    assert value(samples, "f1_comparison", "sandbox", group="all", measure="f1_drop") == 0
+    assert value(samples, "f1_comparison", "sandbox", group="all", measure="f1_drop_limit") == 0.05
+    assert value(samples, "evaluated_flights", "sandbox", group="all", decision="no_alert") == 1002
+    assert value(samples, "f1_comparison", "live", group="origin/ATL", measure="f1_drop_limit") == 0.10
+    assert value(samples, "f1_comparison", "live", group="all", measure="f1_drop") is None
+    assert value(samples, "evaluated_flights", "live", group="all", decision="low_coverage") == 0
 
-    tomorrow = '2025-05-16'
-    assert client.post('/classify', json={'mode': 'live', 'request_id': 'next',
-                       'instances': [valid_instance | {'FL_DATE': tomorrow}]}).is_success
-    refresh('live', tomorrow)
-    late_labels = {'request_id': 'same-id', 'mode': 'live', 'labels': ['severe_delay'] * len(batch['instances'])}
-    assert client.post('/labels', json=late_labels).is_success
-    refresh('live', day)
+    # Phase 3: late live labels arrive the next day -- previous-day metrics update.
+    tomorrow = "2025-05-16"
+    assert client.post(
+        "/classify",
+        json={
+            "mode": "live",
+            "request_id": "next",
+            "instances": [valid_instance | {"FL_DATE": tomorrow}],
+        },
+    ).is_success
+    refresh("live", tomorrow)
+    late_labels = {
+        "request_id": "same-id",
+        "mode": "live",
+        "labels": ["severe_delay"] * len(batch["instances"]),
+    }
+    assert client.post("/labels", json=late_labels).is_success
+    refresh("live", day)
     samples = scrape()
-    assert value(samples, 'label_coverage_ratio', 'live', 'previous', group='all') == 1
-    assert value(samples, 'severe_recall_ratio', 'live', 'previous', group='origin/ATL') == 0
-    assert value(samples, 'severe_recall_ratio', 'live', 'previous', group='carrier/19805') == pytest.approx(1/3)
-    assert value(samples, 'label_coverage_ratio', 'live', group='all') == 0
-    assert value(samples, 'alert_state', 'live', kind='distance_drift', group='all', state='insufficient_data') == 1
-    assert value(samples, 'alert_state', 'live', kind='distance_drift', group='all', state='alert') is None
-    assert value(samples, 'f1_macro', 'sandbox', group='all') == 1
-    print('As labels live chegaram no dia seguinte: a cobertura de ontem passou a 100% e a de hoje continua a 0%.')
+    assert value(samples, "label_coverage_ratio", "live", "previous", group="all") == 1
+    assert value(samples, "severe_recall_ratio", "live", "previous", group="origin/ATL") == 0
+    assert value(samples, "severe_recall_ratio", "live", "previous", group="carrier/19805") == pytest.approx(1 / 3)
+    assert value(samples, "label_coverage_ratio", "live", group="all") == 0
+    assert value(samples, "alert_state", "live", kind="distance_drift", group="all", state="insufficient_data") == 1
+    assert value(samples, "alert_state", "live", kind="distance_drift", group="all", state="alert") is None
+    assert value(samples, "f1_macro", "sandbox", group="all") == 1
+    print(
+        "Live labels arrived the next day: "
+        "yesterday now has 100% coverage, today still at 0%."
+    )

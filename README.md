@@ -1,42 +1,67 @@
 # LAIA — End-to-End MLOps Pipeline for Flight Delay Severity Prediction
 
-Projeto desenvolvido no âmbito da unidade curricular **Laboratório Avançado de Inteligência Artificial (LAIA)**. O objetivo é construir uma pipeline MLOps end-to-end para prever a severidade de atrasos à chegada de voos domésticos nos Estados Unidos, garantindo reprodutibilidade, versionamento, testes automáticos, promoção controlada de modelos e deployment automatizado.
+Projeto desenvolvido no âmbito da unidade curricular **Laboratório Avançado de Inteligência Artificial (LAIA)**. O objetivo é construir uma pipeline MLOps end-to-end para prever a severidade de atrasos à chegada de voos domésticos nos Estados Unidos, com ênfase em reprodutibilidade, versionamento, testes automáticos, promoção controlada de modelos, deployment automatizado e monitorização em produção.
 
-O sistema cobre o fluxo completo desde o código e treino até à disponibilização de uma API de inferência em produção..
+O sistema cobre o fluxo completo: do código e treino até à disponibilização de uma API de inferência em produção, que é avaliada em tempo real por um leaderboard do docente.
+
+> **Contexto do desafio.** Desde 30 de novembro de 2026, um avaliador externo chama o endpoint `/classify` a cada 30 minutos com ~1000 voos novos, por ordem temporal, e ranqueia as equipas pela média de **macro-F1 das últimas 24 horas**. Um ambiente de *sandbox* (janeiro de 2024) envia amostras fixas e devolve os resultados reais em `/labels`, sem pontuar. Só informação disponível **antes da partida programada** pode ser usada — qualquer campo pós-partida (atraso real, cancelamento, taxi times) é proibido.
+
+---
+
+## Índice
+
+1. [Pipeline Overview](#pipeline-overview)
+2. [Problema de Machine Learning](#1-problema-de-machine-learning)
+3. [Features e preprocessing](#2-features-e-preprocessing)
+4. [Treino e seleção do modelo](#3-treino-e-seleção-do-modelo)
+5. [MLflow — tracking e Model Registry](#4-mlflow--experiment-tracking-e-model-registry)
+6. [API de inferência](#5-api-de-inferência)
+7. [Continuous Training](#6-continuous-training)
+8. [Arquitetura](#7-arquitetura)
+9. [Docker e GHCR](#8-docker-e-github-container-registry)
+10. [Pipeline CI/CD](#9-pipeline-cicd)
+11. [Testes](#10-testes)
+12. [Estrutura do repositório](#11-estrutura-do-repositório)
+13. [Execução local](#12-execução-local)
+14. [Reprodutibilidade e rastreabilidade](#13-reprodutibilidade-e-rastreabilidade)
+15. [Endpoint de produção](#14-endpoint-de-produção)
+16. [Monitorização das rondas](#15-monitorização-das-rondas)
 
 ---
 
 ## Pipeline Overview
 
-A pipeline está dividida em quatro workflows independentes e encadeados:
+A pipeline está dividida em quatro workflows independentes e encadeados. Cada um só arranca se o anterior terminar com sucesso, e cada etapa de promoção tem um teste a montante que funciona como *gate*:
 
 ```text
 1 - Continuous Integration
-├─ Unit tests
-├─ Build training image
-├─ Build serving image
-└─ Push das imagens para GHCR com tag do commit
+├─ Unit tests (treino, API, monitoring) em Docker
+├─ Build da imagem de training
+├─ Build da imagem de serving
+└─ Push das imagens para o GHCR com a tag do commit (só em push para main)
         ↓
 2 - Continuous Delivery
-├─ Train model
-├─ Registo no MLflow com alias commit-<SHA>
-├─ Arranque temporário da API
-├─ End-to-end tests
-└─ Promoção para staging
+├─ Treino do modelo na imagem training:<SHA>
+├─ Registo no MLflow com o alias commit-<SHA>
+├─ Arranque temporário da API serving:<SHA>
+├─ End-to-end tests contra a API viva          ← gate
+├─ Promoção da imagem para serving:staging
+└─ Promoção do modelo para @staging
         ↓
 3 - Continuous Staging
-├─ Teste da imagem/modelo em staging
-├─ End-to-end tests
-└─ Promoção para production
+├─ Arranque da API em staging com SQLite temporário
+├─ End-to-end tests + verificação do relatório de monitoring  ← gate
+├─ Promoção da imagem para serving:production
+└─ Promoção do modelo para @production
         ↓
-4 - Continuous Deployment
-├─ Execução na VM de deployment
-├─ Pull de serving:production
-├─ Substituição da API anterior
-└─ Health check da API em produção
+4 - Continuous Deployment (na VM1)
+├─ Pull de serving:production (confirma que inclui o monitor)
+├─ Arranque da API @production + health check
+├─ Arranque do sidecar flight-monitor (SQLite partilhado)
+└─ Arranque do Prometheus + Grafana e verificação da recolha
 ```
 
-Os workflows encontram-se em `.github/workflows/` e são executados por self-hosted runners nas VMs do projeto.
+Os workflows estão em `.github/workflows/` e correm em **self-hosted runners** nas VMs do projeto. O que move cada etapa é um alias no MLflow e uma tag de imagem no GHCR — nunca um novo treino.
 
 ---
 
@@ -44,30 +69,30 @@ Os workflows encontram-se em `.github/workflows/` e são executados por self-hos
 
 Cada voo é classificado numa de três categorias de atraso à chegada:
 
-| Classe | Definição |
-|---|---|
-| `on_time` | atraso inferior a 15 minutos |
-| `moderate_delay` | atraso entre 15 e menos de 60 minutos |
-| `severe_delay` | atraso igual ou superior a 60 minutos |
+| Classe | Definição | Prevalência (treino) |
+|---|---|---|
+| `on_time` | atraso inferior a 15 minutos | ~76% |
+| `moderate_delay` | atraso entre 15 e menos de 60 minutos | ~17% |
+| `severe_delay` | atraso igual ou superior a 60 minutos | ~7% |
 
-O desenvolvimento utiliza dados históricos do **US Bureau of Transportation Statistics (BTS)**. Apenas atributos disponíveis antes da partida programada são usados como features.
+As classes estão **fortemente desbalanceadas**. Responder sempre `on_time` dá ~0.76 de accuracy mas apenas ~0.29 de macro-F1 — por isso a métrica principal é o **macro-F1**, que dá o mesmo peso às três classes.
+
+Os dados vêm do **US Bureau of Transportation Statistics (BTS)**. O dataset limpo (~12,7M linhas) é produzido na fase de EDA (`notebooks/`) e usa os nomes internos "EDA": `YEAR`, `MONTH`, `DAY_OF_WEEK`, `AIRLINE_ID`, `ORIGIN_AIRPORT`, `ORIGIN_STATE`, `DEST_AIRPORT`, `DEST_STATE`, `DEPARTURE_TIME` (HHMM), `ARRIVAL_TIME` (HHMM), `DISTANCE`, e o alvo `ARR_DELAY_CATEGORY`.
 
 ### Organização temporal dos dados
 
-A configuração atual usa:
+A separação preserva a ordem temporal, aproximando a avaliação de um cenário real (treinar no passado, avaliar no futuro). A configuração atual (`src/config/config.yaml`):
 
-- **2022** para treino e validação;
+- **2022** para treino e validação (validação a partir de **outubro de 2022**);
 - **2023** como conjunto de teste temporal;
-- início da validação em **outubro de 2022**;
-- amostragem configurável para reduzir o custo computacional durante o desenvolvimento.
-
-Esta separação preserva a ordem temporal e aproxima a avaliação de um cenário real, em que o modelo é treinado em dados históricos e avaliado em dados futuros.
+- avaliação final do docente feita em **2024+**, para simular *data drift*;
+- amostragem configurável (por omissão **2M linhas**, 60/20/20) para controlar o custo computacional.
 
 ---
 
 ## 2. Features e preprocessing
 
-A API recebe os campos BTS usados pelo modelo:
+A API recebe os campos **BTS com os nomes originais** do dataset:
 
 ```text
 FL_DATE
@@ -81,190 +106,163 @@ CRS_ARR_TIME
 DISTANCE
 ```
 
-O `FlightInputAdapter`, em `src/preprocessing/pipeline.py`, assegura a adaptação entre os nomes BTS recebidos pela API e as features internas usadas pelo pipeline.
-
-O preprocessing inclui:
-
-- derivação de `MONTH` e `DAY_OF_WEEK` a partir de `FL_DATE`;
-- validação de datas, horários HHMM e distância;
-- normalização de strings categóricas;
-- tratamento de valores categóricos desconhecidos sem falhas inesperadas;
-- extração da hora a partir dos horários programados;
-- transformação específica de acordo com a família do modelo.
-
-Para modelos lineares são usados `OneHotEncoder` e `StandardScaler`. Para modelos baseados em árvores é usado `OrdinalEncoder`, com suporte explícito para categorias não observadas durante o treino.
-
-O pipeline completo segue a sequência:
+Todo o preprocessing vive em `src/preprocessing/pipeline.py` e é aplicado por três transformers, por esta ordem:
 
 ```text
-FlightInputAdapter → preprocessing → classifier
+FlightInputAdapter → FeatureEngineer → ColumnTransformer → classifier
 ```
+
+### 2.1 `FlightInputAdapter` — contrato de entrada
+
+Converte os nomes BTS para os nomes EDA, valida e normaliza:
+
+- deriva `YEAR`, `MONTH` e `DAY_OF_WEEK` a partir de `FL_DATE` quando não são fornecidos;
+- valida datas, horários HHMM (0000–2359 ou 2400) e distância positiva;
+- normaliza strings categóricas (trim + maiúsculas), tratando `AIRLINE_ID` como rótulo;
+- `YEAR` é mantido como coluna **transitória** (usada à frente para o índice temporal) e descartado antes do modelo.
+
+### 2.2 `FeatureEngineer` — features derivadas
+
+Cria três famílias de features, com uma regra central: **treino e inferência vêem valores diferentes de propósito, para não haver *leakage***.
+
+- **`IS_WEEKEND`** — sábado ou domingo.
+- **Target rates** — `{ORIGIN, DEST, CARRIER, ROUTE} × {SEVERE, MODERATE}_RATE`, ou seja, a probabilidade histórica de atraso por chave. No **treino** usa uma *monthly-expanding mean* (cada linha só vê meses estritamente anteriores — anti-leakage); na **inferência** usa a *frozen full-train rate* aprendida uma vez. Chaves nunca vistas caem no *prior* global do treino.
+- **`SCHEDULED_FLIGHTS_IN_HOUR`** — nº de voos programados em (aeroporto de origem, hora).
+
+### 2.3 `ColumnTransformer` — codificação por família de modelo
+
+- **Modelos lineares** (LogisticRegression): `OneHotEncoder` nas categóricas e na hora, `StandardScaler` nos numéricos.
+- **Modelos de árvore** (RandomForest): `OrdinalEncoder` (`unknown_value=-1`) e numéricos em *passthrough*.
+
+Categorias nunca vistas na inferência **nunca falham**: o one-hot ignora-as e o ordinal mapeia-as para -1.
 
 ---
 
 ## 3. Treino e seleção do modelo
 
-O treino é implementado em `src/training/train.py`.
+O treino está em `src/training/train.py` e é totalmente orientado pela config.
 
-### Baseline
+### 3.1 Partições temporais
 
-É treinado um `DummyClassifier(strategy="most_frequent")`, usado como referência mínima para comparação.
+| Partição | Cobertura | Uso |
+|---|---|---|
+| `train` | 2022, meses < 10 (Jan–Set) | treino dos candidatos |
+| `validation` | 2022, meses ≥ 10 (Out–Dez) | seleção do melhor candidato |
+| `refit` | 2022 inteiro | fit do modelo que vai a **teste honesto** |
+| `test` | 2023 | avaliação honesta (ano não visto) |
+| `refit_full` | 2022 + 2023 | fit do **modelo de produção** |
 
-### Modelos avaliados
+### 3.2 Modelo e grelha
 
-A configuração atual avalia:
+A config atual avalia **apenas `RandomForestClassifier`** (LogisticRegression e HistGradientBoosting foram testados e removidos por não melhorarem). A grelha está focada em 2 configurações:
 
-- `RandomForestClassifier`;
-- `LogisticRegression`.
-
-Cada família é testada com várias configurações definidas em `src/config/config.yaml`.
-
-### Critério de seleção
-
-A métrica principal é:
-
-```text
-f1_macro
+```yaml
+n_estimators: [300]
+max_depth: [25]
+min_samples_split: [5]
+min_samples_leaf: [10, 50]
+max_features: [sqrt]
+class_weight: [{on_time: 1, moderate_delay: 3, severe_delay: 6}]
 ```
 
-Esta métrica dá o mesmo peso às três classes e evita que o desempenho da classe maioritária domine a avaliação.
+O `class_weight` assimétrico penaliza mais os erros nas classes minoritárias, atacando a sub-representação de `severe_delay`.
 
-O processo de treino:
+### 3.3 Fluxo de treino
 
-1. cria o baseline;
-2. treina os modelos candidatos;
-3. compara os resultados de validação;
-4. seleciona a melhor configuração por `f1_macro`;
-5. refaz o treino do melhor modelo com os dados de treino definidos;
-6. avalia o modelo final no conjunto temporal de 2023;
-7. regista o modelo no MLflow Model Registry.
+1. **Baseline** — treina um `DummyClassifier(strategy="most_frequent")` e regista o seu macro-F1 de validação. Nenhum candidato é registado se não o superar (`minimum_improvement_over_dummy`).
+2. **Grid search** — treina cada configuração em `train`, avalia em `validation`, e seleciona a melhor por **`f1_macro`**.
+3. **Modelo de teste (métricas honestas)** — refaz o fit do vencedor em `refit` (só 2022) e avalia uma única vez em `test` (2023). Estas são as métricas honestas reportadas, porque o ano de teste nunca foi visto no fit.
+4. **Modelo de produção** — com `refit_on_train_and_test: true`, refaz o fit em `refit_full` (2022 + 2023, amostrado para `refit_full_sample_size`) com os mesmos hiperparâmetros, opcionalmente fundindo o incremento de Continuous Training. **As métricas de teste continuam honestas**; só o modelo que é registado muda.
+5. **Registo e verificação** — regista o modelo de produção no MLflow, confirma que recarrega (flavors sklearn e pyfunc) e que sobrevive a um aeroporto/companhia nunca vistos, e atribui o alias `commit-<SHA>`.
 
-O dataset é também identificado através de um **SHA-256**, permitindo associar cada run à versão concreta dos dados usada no treino.
+Cada run guarda ainda o **SHA-256 do dataset**, o `commit_sha`, as importâncias das features e um `training_summary.json`, associando a experiência à versão exata de código e de dados.
 
 ---
 
 ## 4. MLflow — experiment tracking e Model Registry
 
-O MLflow é usado para tracking das experiências e versionamento dos modelos.
-
-Servidor configurado no projeto:
+O MLflow corre na **VM2** (`http://10.17.0.238:5000`) e serve como tracking e Model Registry.
 
 ```text
-VM2 → MLflow → porta 5000
-```
-
-O experimento principal é:
-
-```text
-flight-delay-severity
-```
-
-O modelo registado é:
-
-```text
-flight-delay-classifier
+Experimento: flight-delay-severity
+Modelo:      flight-delay-classifier
 ```
 
 ### Informação registada
 
-As runs incluem, entre outros elementos:
-
-- parâmetros dos modelos;
-- métricas de validação e teste;
-- `commit_sha`;
-- `dataset_sha256`;
-- identificação do papel da run (`reference`, `candidate` ou `final`);
-- artefactos de treino;
-- `training_summary.json`.
+Cada run inclui parâmetros, métricas de validação e teste, matrizes de confusão (JSON + PNG), `commit_sha`, `dataset_sha256`, o papel da run (`reference`, `candidate` ou `final`), os artefactos de treino, a referência de monitoring (`monitoring/reference.json`) e o `training_summary.json`.
 
 ### Versionamento e promoção
 
-Após o treino, a nova versão recebe um alias associado ao commit:
+Cada nova versão nasce com o alias `commit-<SHA>` e sobe de fase só depois dos testes correspondentes:
 
 ```text
 commit-<SHA>
-```
-
-A promoção é feita apenas depois das validações correspondentes:
-
-```text
-commit-<SHA>
-      ↓ E2E tests
+      ↓ end-to-end tests (Continuous Delivery)
 staging
-      ↓ staging tests
+      ↓ staging tests + monitoring (Continuous Staging)
 production
 ```
 
-O script `src/model_promotion/promote_model.py` é responsável por mover o alias entre fases sem criar uma nova versão do modelo.
+`src/model_promotion/promote_model.py` move o alias entre fases **sem criar nova versão**. Lê tudo de variáveis de ambiente (`MLFLOW_TRACKING_URI`, `MLFLOW_MODEL_NAME`, `FROM_ALIAS`, `TO_ALIAS`), que os workflows injetam por passo (`commit-<SHA> → staging`, depois `staging → production`).
 
 ---
 
 ## 5. API de inferência
 
-A API é implementada em **FastAPI** e encontra-se em `src/api/`.
-
-No arranque, resolve o alias configurado no MLflow para uma versão concreta do modelo e carrega o pipeline completo uma única vez.
+Implementada em **FastAPI** (`src/api/`). No arranque resolve o alias configurado para uma versão concreta e carrega o pipeline completo uma única vez. Princípio central: **nunca rejeitar um batch** — campos em falta, nulos ou inválidos são imputados, e qualquer instância que o modelo não consiga pontuar cai num rótulo de fallback.
 
 ### `GET /health`
 
-Indica se a API está ativa e qual modelo está a servir:
-
 ```json
-{
-  "status": "ok",
-  "model": "flight-delay-classifier",
-  "alias": "production",
-  "version": "9"
-}
+{ "status": "ok", "model": "flight-delay-classifier", "alias": "production", "version": "18" }
 ```
 
 ### `POST /classify`
 
-Aceita inferência em batch:
+Aceita o envelope do leaderboard (`request_id` e `mode` são lidos, não rejeitados) e devolve um rótulo por instância, na mesma ordem, em menos de 30 s:
 
 ```json
 {
+  "request_id": "r-1",
+  "mode": "live",
   "instances": [
-    {
-      "FL_DATE": "2025-05-15",
-      "OP_CARRIER_AIRLINE_ID": 19805,
-      "ORIGIN": "ATL",
-      "ORIGIN_STATE_ABR": "GA",
-      "DEST": "LAX",
-      "DEST_STATE_ABR": "CA",
-      "CRS_DEP_TIME": 1430,
-      "CRS_ARR_TIME": 1615,
-      "DISTANCE": 1946.0
-    }
+    { "FL_DATE": "2024-02-01", "OP_CARRIER_AIRLINE_ID": 19805, "ORIGIN": "JFK",
+      "ORIGIN_STATE_ABR": "NY", "DEST": "LAX", "DEST_STATE_ABR": "CA",
+      "CRS_DEP_TIME": 1430, "CRS_ARR_TIME": 1615, "DISTANCE": 1946.0 }
   ]
 }
 ```
 
-Resposta:
-
 ```json
-{
-  "classifications": ["on_time"]
-}
+{ "classifications": ["on_time"] }
 ```
 
-A ordem das previsões é preservada relativamente às instâncias recebidas.
+Inclui ainda: validação de schema com Pydantic, inferência em batches para controlar a memória, aceitação de campos extra (ignorados e reportados em `X-Ignored-Fields`), e `422`/`500` em erros de validação/inesperados.
 
-A API inclui ainda:
+**Camada de robustez (sem retrain):** `schemas.py` aceita qualquer input; `clean_value` imputa defaults seguros (carrier→`999999`, aeroporto/estado→`UNK`, hora inválida→`0`, distância ≤ 0 →`800`); em último caso aplica-se `FALLBACK_LABEL = "on_time"`.
 
-- validação do schema com Pydantic;
-- rejeição de pedidos vazios ou valores inválidos;
-- limite configurável do número de instâncias;
-- inferência em batches para controlar utilização de memória;
-- aceitação de campos extra, que são ignorados pelo modelo e reportados no header `X-Ignored-Fields`;
-- resposta `422` para erros de validação do pipeline;
-- resposta genérica `500` para erros inesperados, mantendo o detalhe nos logs.
+### `POST /labels`
+
+Recebe os resultados reais após a avaliação (`request_id`, `mode`, `labels`, `outcomes`), responde `200` e alimenta a monitorização. As labels seguem a ordem dos voos; o `mode` separa `sandbox` de `live`. Se a escrita no journal falhar, responde `503` a pedir reenvio (as previsões já foram devolvidas na mesma).
+
+### `GET /metrics/`
+
+Expõe, em formato Prometheus, contadores de pedidos, latência, erros de escrita e as métricas dos relatórios diários do monitor (ver [secção 15](#15-monitorização-das-rondas)).
 
 ---
 
-## 6. Arquitetura
+## 6. Continuous Training
 
-O projeto usa duas máquinas virtuais e dois self-hosted GitHub Actions runners.
+`src/continuous_training/build_dataset.py` constrói um **incremento de treino** a partir do journal de monitorização (os voos reais recolhidos via `/labels`), no mesmo schema do CSV processado.
+
+Esse incremento é fundido **apenas no refit de produção** (quando `continuous_training_path` está definido na config), nunca nas partições honestas `train`/`validation`/`test`. Assim o modelo servido aprende com voos recentes sem contaminar as métricas de avaliação.
+
+---
+
+## 7. Arquitetura
+
+Duas máquinas virtuais, dois self-hosted runners:
 
 ```text
                          GitHub
@@ -274,219 +272,87 @@ O projeto usa duas máquinas virtuais e dois self-hosted GitHub Actions runners.
                      Registry (GHCR)
                            │
              ┌─────────────┴─────────────┐
-             │                           │
              ▼                           ▼
         VM2 — Training               VM1 — Deployment
         ──────────────               ────────────────
-        MLflow                       FastAPI
-        Model Registry               serving:production
-        training runner              deployment runner
-        CI / CD / Staging            flight-api
-             │                           │
+        MLflow + Model Registry      FastAPI (flight-api)
+        runner "training"            flight-monitor (sidecar)
+        CI / CD / Staging            Prometheus + Grafana
+             │                       runner "deployment"
              └──── MLflow model ─────────┘
 ```
 
-### VM2 — treino e MLflow
-
-Responsabilidades principais:
-
-- servidor MLflow;
-- Model Registry;
-- execução dos workflows de CI, CD e Continuous Staging;
-- acesso ao dataset de treino;
-- runner `laia-vm2-training` com label `training`.
-
-### VM1 — deployment
-
-Responsabilidades principais:
-
-- execução da API de produção;
-- pull da imagem `serving:production`;
-- carregamento do modelo `@production` a partir do MLflow da VM2;
-- runner `laia-vm1-deployment` com label `deployment`.
+- **VM2 (`10.17.0.238`)** — servidor MLflow + Model Registry; corre os workflows de CI, CD e Staging; acesso ao dataset de treino. Runner `laia-vm2-training` (label `training`).
+- **VM1 (`10.17.0.212`)** — API de produção que carrega o modelo `@production` do MLflow da VM2; sidecar de monitoring; Prometheus + Grafana. Runner `laia-vm1-deployment` (label `deployment`).
 
 ---
 
-## 7. Docker e GitHub Container Registry
+## 8. Docker e GitHub Container Registry
 
-O projeto usa imagens distintas para treino e serving.
-
-### Training image
+Imagens distintas para treino e serving, publicadas no GHCR:
 
 ```text
-infra/training/Dockerfile
+ghcr.io/luispereira15/laia-training      (infra/training/Dockerfile)   → python -m src.training.train
+ghcr.io/luispereira15/laia-serving       (infra/vm1-api/Dockerfile)    → FastAPI + Uvicorn (+ monitor sidecar)
 ```
 
-Executa:
-
-```text
-python -m src.training.train
-```
-
-### Serving image
-
-```text
-infra/vm1-api/Dockerfile
-```
-
-Executa a API FastAPI com Uvicorn.
-
-### GHCR
-
-As imagens são publicadas em:
-
-```text
-ghcr.io/luispereira15/laia-training
-ghcr.io/luispereira15/laia-serving
-```
-
-A estratégia de tags permite manter rastreabilidade entre código, modelo e imagem:
+A estratégia de tags mantém a rastreabilidade código ↔ modelo ↔ imagem:
 
 ```text
 training:<commit SHA>
-serving:<commit SHA>
-serving:staging
-serving:production
+serving:<commit SHA>   →   serving:staging   →   serving:production
 ```
 
-As imagens associadas a commits são construídas na CI. A imagem de serving é promovida para `staging` e depois para `production` apenas quando as validações respetivas passam.
+A imagem de serving só é promovida para `staging` e depois `production` quando as validações respetivas passam.
 
 ---
 
-## 8. Pipeline CI/CD
+## 9. Pipeline CI/CD
 
-### 8.1 Continuous Integration
+Quatro workflows em `.github/workflows/`, encadeados por `workflow_run`.
 
-Ficheiro:
+### 9.1 Continuous Integration — `1_continuous_integration.yml`
 
-```text
-.github/workflows/1_continuous_integration.yml
-```
+Corre em pushes e Pull Requests. Executa os unit tests (treino, API, monitoring) em Docker, faz build das imagens de training e serving com a tag do SHA e publica-as no GHCR **apenas em push para `main`**. Limpa a cache e as imagens sem tag no fim. PRs externos não correm no self-hosted runner.
 
-Executa em pushes e Pull Requests para `main`.
+### 9.2 Continuous Delivery — `2_continuous_delivery.yml`
 
-Responsabilidades:
+Arranca após uma CI bem-sucedida em `main`. Treina o modelo na imagem `training:<SHA>` com o dataset da VM2, regista-o como `commit-<SHA>`, arranca temporariamente `serving:<SHA>`, corre os **end-to-end tests** contra a API viva e — só se passarem — promove a imagem para `serving:staging` e o modelo para `@staging`.
 
-1. checkout do código;
-2. testes de treino, API e monitoring em Docker;
-3. build das imagens de training e serving;
-4. tag das imagens com o SHA do commit;
-5. publicação no GHCR quando a execução corresponde a um push na `main`;
-6. limpeza da cache de build e das imagens sem tag no fim do job.
+### 9.3 Continuous Staging — `3_continuous_staging.yml`
 
-Pull Requests externos não são executados no self-hosted runner.
+Arranca após o Delivery. Valida o SHA candidato, arranca a API em staging com um SQLite temporário, corre de novo os E2E e **verifica o relatório de monitoring** (confirma que os voos de sandbox ficaram associados às labels por ronda e por dia). Se tudo passar, promove a imagem para `serving:production` e o modelo para `@production`.
 
-### 8.2 Continuous Delivery
+### 9.4 Continuous Deployment — `4_continuous_deployment.yml`
 
-Ficheiro:
-
-```text
-.github/workflows/2_continuous_delivery.yml
-```
-
-É iniciado após uma CI bem-sucedida originada por um push na `main`.
-
-Responsabilidades:
-
-1. obter o SHA da execução anterior;
-2. obter o código desse commit;
-3. autenticar no GHCR;
-4. executar o treino em Docker com a imagem `training:<SHA>` e o dataset da VM2;
-5. registar o modelo como `commit-<SHA>`;
-6. arrancar temporariamente `serving:<SHA>`;
-7. executar E2E tests contra a API real;
-8. promover a imagem para `serving:staging`;
-9. promover o modelo para `@staging`;
-10. remover o container temporário.
-
-Se os E2E tests falharem, não existe promoção para staging.
-
-### 8.3 Continuous Staging
-
-Ficheiro:
-
-```text
-.github/workflows/3_continuous_staging.yml
-```
-
-É iniciado após um Continuous Delivery bem-sucedido.
-
-Responsabilidades:
-
-1. validar o SHA candidato;
-2. arrancar a API com a imagem desse SHA, o alias `commit-<SHA>` e um SQLite temporário;
-3. executar health check;
-4. executar novamente os E2E e confirmar que os dois voos de sandbox ficaram associados às labels nos relatórios por ronda e por dia;
-5. promover a imagem para `serving:production`;
-6. promover o modelo para `@production`;
-7. remover o container temporário.
-
-### 8.4 Continuous Deployment
-
-Ficheiro:
-
-```text
-.github/workflows/4_continuous_deployment.yml
-```
-
-É executado no runner da VM1 após Continuous Staging bem-sucedido.
-
-Responsabilidades:
-
-1. Obter a imagem `serving:production` do GHCR e verificar que inclui o módulo de monitoring.
-2. Arrancar a API com o alias `production` e aguardar pela resposta de `/health`.
-3. Arrancar o `flight-monitor` e confirmar que vê o SQLite partilhado com a API.
-4. Arrancar o Prometheus e o Grafana, abrir o dashboard pela API do Grafana e confirmar que o Prometheus consegue recolher métricas da API de voos.
-
-O container de produção usa `--restart unless-stopped`, permitindo recuperação automática após reinícios do Docker ou da VM.
+Corre no runner da VM1. Faz pull de `serving:production` (confirmando que inclui o módulo de monitoring), arranca a API `@production` e espera pelo `/health`, arranca o `flight-monitor` (confirmando que vê o SQLite partilhado), e arranca o Prometheus + Grafana, validando a recolha de métricas. O container de produção usa `--restart unless-stopped` para recuperar após reinícios.
 
 ---
 
-## 9. Testes
+## 10. Testes
 
-Os testes encontram-se em `tests/`.
+Os testes estão em `tests/` e correm em Docker na CI.
 
-### Unit tests — treino e preprocessing
-
-`tests/test_train.py` verifica, entre outros pontos:
-
-- ordem das features;
-- aceitação dos campos BTS;
-- derivação das features temporais;
-- rejeição de valores inválidos;
-- capacidade de treino/predição do pipeline;
-- categorias não observadas durante o treino.
-
-### Unit tests — API
-
-`tests/test_api.py` verifica:
-
-- `/health`;
-- correspondência entre número de inputs e outputs;
-- ordem das previsões;
-- campos extra ignorados;
-- pedidos vazios;
-- valores inválidos;
-- conversão de erros de validação para HTTP `422`.
-
-### End-to-end tests
-
-`tests/test_e2e.py` é executado contra uma API real carregada com um modelo do MLflow e valida:
-
-- `/health`;
-- `/classify`;
-- número de previsões;
-- classes de saída válidas.
-
-Os mesmos E2E tests são usados antes das promoções para `staging` e `production`.
+| Ficheiro | Cobre |
+|---|---|
+| `test_train.py` | Ordem das features, aceitação de campos BTS, derivação temporal, rejeição de valores inválidos, treino/predição e categorias não vistas. |
+| `test_pipeline.py` | `FlightInputAdapter`, listas de features e o pipeline end-to-end de preprocessing. |
+| `test_api.py` | `/health`, `/classify` (ordem, campos extra, nulos, batch misto), fallback do modelo, `/labels` e persistência no SQLite. |
+| `test_e2e.py` | API real com um modelo do MLflow — usado antes das promoções para staging e production. |
+| `test_monitoring.py` | Relatórios diários, métricas Prometheus, drift (PSI) e alertas. |
+| `test_monitoring_history.py` | Chegada de labels tardias e janelas `latest`/`previous`. |
+| `test_monitoring_matching.py` | Associação de labels reais às posições dos voos. |
+| `test_monitoring_worker.py` | O worker de monitoring em modo `--watch`. |
 
 ---
 
-## 10. Estrutura do repositório
+## 11. Estrutura do repositório
 
 ```text
 LAIA/
 ├── .github/
+│   ├── scripts/
+│   │   └── wait-for-api.sh
 │   └── workflows/
 │       ├── 1_continuous_integration.yml
 │       ├── 2_continuous_delivery.yml
@@ -497,130 +363,133 @@ LAIA/
 │   │   └── Dockerfile
 │   ├── vm1-api/
 │   │   ├── Dockerfile
-│   │   └── compose.yml
-│   └── vm2-mlflow/
-│       ├── Dockerfile
-│       └── compose.yml
-├── notebooks/
-│   ├── eda.ipynb
-│   └── variables.md
+│   │   ├── compose.yml              # API + sidecar flight-monitor, volume partilhado
+│   │   └── .env.example
+│   ├── vm2-mlflow/
+│   │   ├── Dockerfile
+│   │   ├── compose.yml
+│   │   └── requirements.txt
+│   └── monitoring/
+│       ├── compose.yml              # Prometheus + Grafana
+│       ├── prometheus.yml
+│       └── grafana/                 # datasource + dashboard provisionados
+├── notebooks/                       # EDA
 ├── src/
 │   ├── api/
-│   │   ├── main.py
+│   │   ├── main.py                  # /health, /classify, /labels, /metrics/
 │   │   ├── schemas.py
 │   │   └── settings.py
 │   ├── config/
 │   │   └── config.yaml
+│   ├── continuous_training/
+│   │   └── build_dataset.py
 │   ├── model_promotion/
 │   │   └── promote_model.py
+│   ├── monitoring/
+│   │   ├── alerts.py                # regras de drift de inputs e de desempenho
+│   │   ├── daily_report.py          # relatório por data de voo / versão / grupo
+│   │   ├── drift.py                 # PSI das distâncias
+│   │   ├── flights.py               # registos de voo ordenados por batch
+│   │   ├── json_io.py               # escrita atómica dos snapshots
+│   │   ├── matching.py              # associação label ↔ previsão
+│   │   ├── profile.py               # agregação de inputs/labels (offline = online)
+│   │   ├── prometheus.py            # expõe os relatórios em /metrics/
+│   │   ├── reference.py             # referência histórica (inputs + desempenho)
+│   │   ├── report.py                # relatório de uma ronda / modo --watch
+│   │   └── store.py                 # journal SQLite transacional
 │   ├── preprocessing/
-│   │   └── pipeline.py
-│   └── training/
-│       └── train.py
+│   │   └── pipeline.py              # FlightInputAdapter, FeatureEngineer, HourExtractor
+│   ├── training/
+│   │   └── train.py
+│   └── classification_metrics.py
 ├── tests/
 │   ├── test_api.py
 │   ├── test_e2e.py
-│   └── test_train.py
-├── Dockerfile
+│   ├── test_pipeline.py
+│   ├── test_train.py
+│   ├── test_monitoring.py
+│   ├── test_monitoring_history.py
+│   ├── test_monitoring_matching.py
+│   └── test_monitoring_worker.py
+├── Dockerfile                       # container de desenvolvimento
 ├── docker-compose.yml
 ├── requirements.txt
 └── README.md
 ```
 
-Os datasets não são guardados no Git nem incluídos nas imagens Docker.
+Os datasets **não** são guardados no Git nem incluídos nas imagens Docker.
 
 ---
 
-## 11. Execução local
+## 12. Execução local
 
 ### Requisitos
 
-- Docker com suporte a containers Linux;
-- Docker Compose;
-- Git.
+Docker (containers Linux), Docker Compose e Git.
 
 ### Ambiente de desenvolvimento
 
-Na raiz do projeto:
-
 ```bash
 docker compose up -d --build
-```
-
-Executar comandos Python dentro do container:
-
-```bash
 docker compose exec dev python --version
 ```
 
 ### Unit tests
 
 ```bash
-docker compose run --rm \
-  dev python -m pytest \
-    tests/test_train.py \
-    tests/test_api.py \
-    -v \
-    -p no:cacheprovider
+docker compose run --rm dev python -m pytest tests/ -v -p no:cacheprovider
 ```
 
 ### Treino manual
 
-O treino requer um `COMMIT_SHA` para assegurar rastreabilidade:
+O treino exige um `COMMIT_SHA` para rastreabilidade:
 
 ```bash
 export COMMIT_SHA=$(git rev-parse HEAD)
 python -m src.training.train
 ```
 
-O caminho do dataset pode ser alterado através de `DATA_PATH`.
+O caminho do dataset e os tamanhos de amostra são configuráveis por variáveis de ambiente (`DATA_PATH`, `TRAIN_SAMPLE_SIZE`, …), que têm precedência sobre `config.yaml`. Para um *smoke test* rápido antes de um treino longo:
+
+```bash
+TRAIN_SAMPLE_SIZE=50000 VALIDATION_SAMPLE_SIZE=20000 TEST_SAMPLE_SIZE=20000 \
+  python -m src.training.train
+```
 
 ### API
 
-A API requer:
+A API lê de variáveis de ambiente (ver `infra/vm1-api/.env.example`):
 
 ```text
-MLFLOW_TRACKING_URI
-MLFLOW_MODEL_NAME
-MODEL_ALIAS
-API_MAX_INSTANCES
-API_BATCH_SIZE
-API_PORT
+MLFLOW_TRACKING_URI   MLFLOW_MODEL_NAME   MODEL_ALIAS
+API_MAX_INSTANCES     API_BATCH_SIZE      API_PORT   HOST_PORT
 ```
 
-Pode ser executada através da infraestrutura definida em `infra/vm1-api/` ou diretamente com a imagem de serving.
+Pode correr pela infraestrutura em `infra/vm1-api/` ou diretamente com a imagem de serving.
 
 ---
 
-## 12. Reprodutibilidade e rastreabilidade
+## 13. Reprodutibilidade e rastreabilidade
 
-A pipeline relaciona explicitamente os diferentes artefactos através do commit Git:
+Cada artefacto está ligado ao commit de Git:
 
 ```text
 Git commit <SHA>
       ↓
 training:<SHA> / serving:<SHA>
       ↓
-MLflow run com commit_sha=<SHA>
+MLflow run com commit_sha=<SHA> + dataset_sha256
       ↓
-modelo @commit-<SHA>
-      ↓
-staging
-      ↓
-production
+modelo @commit-<SHA>  →  @staging  →  @production
 ```
 
-Além do SHA do código, o treino regista o hash SHA-256 do dataset, permitindo identificar tanto o código como os dados associados a uma experiência.
-
-O histórico de Git, Pull Requests, GitHub Actions, GHCR e MLflow fornece evidência do processo de desenvolvimento, validação e promoção dos artefactos.
+Além do SHA do código, o treino regista o **SHA-256 do dataset**, identificando código e dados de cada experiência. Seeds fixas (`random_seed: 42`) e dependências pinadas (`requirements.txt`) garantem reprodutibilidade. O histórico de Git, PRs, GitHub Actions, GHCR e MLflow é a evidência do processo.
 
 ---
 
-## 13. Endpoint de produção
+## 14. Endpoint de produção
 
-A API de produção é disponibilizada pela VM1 na porta `8080` do host e `8000` do container.
-
-Endpoints principais:
+A API de produção é servida pela VM1 na porta `8080` do host (→ `8000` do container):
 
 ```text
 GET  /health
@@ -629,36 +498,44 @@ POST /labels
 GET  /metrics/
 ```
 
-O endpoint a fornecer para inferência é:
+O endpoint de inferência a registar no avaliador é `http://<VM1_IP>:8080/classify` (por omissão `http://10.17.0.212:8080/classify`).
 
-```text
-http://<VM1_IP>:8080/classify
+### Deploy manual na VM1
+
+Não dispara retrain — usa o modelo já registado:
+
+```bash
+cd ~/LAIA && git pull
+docker compose -f infra/vm1-api/compose.yml up -d --build
+docker ps                                  # 0.0.0.0:8080->8000
+curl http://localhost:8080/health          # confirmar a versão servida
 ```
-
-O endereço concreto depende da rede de deployment e deve ser registado no mecanismo de avaliação disponibilizado para o projeto.
-
 
 ### Ensaio local de drift na distância
 
-Com acesso ao MLflow e ao CSV usado no treino, gerar a referência de distância da versão a avaliar. O comando verifica o hash do CSV e escreve um ficheiro separado da referência de desempenho.
+Com acesso ao MLflow e ao CSV de treino, gerar a referência de distância da versão a avaliar (verifica o hash do CSV e escreve um ficheiro separado da referência de desempenho):
 
 ```bash
-docker compose run --rm -e MLFLOW_TRACKING_URI=http://10.17.0.238:5000 dev python -m src.monitoring.reference --version 15 --distance-only --csv src/data/processed/cleaned_flights_data.csv --output-dir artifacts/monitoring
+docker compose run --rm -e MLFLOW_TRACKING_URI=http://10.17.0.238:5000 dev \
+  python -m src.monitoring.reference --version 15 --distance-only \
+    --csv src/data/processed/cleaned_flights_data.csv --output-dir artifacts/monitoring
 ```
 
-Para uma base SQLite com previsões já registadas, substituir o caminho e a data pelos do ensaio.
+Para uma base SQLite com previsões já registadas:
 
 ```bash
-docker compose run --rm dev python -m src.monitoring.daily_report --db caminho/para/events.sqlite --mode sandbox --flight-day 2024-02-01 --reference-dir artifacts/monitoring --trial-late-alert
+docker compose run --rm dev python -m src.monitoring.daily_report \
+  --db caminho/para/events.sqlite --mode sandbox --flight-day 2024-02-01 \
+  --reference-dir artifacts/monitoring --trial-late-alert
 ```
 
-O ensaio compara partidas previstas das 20h45 às 23h59 com a referência do mesmo horário. O relatório assinala drift se houver pelo menos 1 000 distâncias válidas e PSI superior a 0,03. A regra é experimental e funciona antes das labels.
+O ensaio compara partidas previstas das 20h45 às 23h59 com a referência do mesmo horário e assinala drift se houver ≥ 1000 distâncias válidas e PSI > 0,03. É uma regra experimental que funciona **antes** das labels.
 
 ---
 
-## 14. Monitorização das rondas
+## 15. Monitorização das rondas
 
-A API guarda cada previsão e a versão do modelo no SQLite. O avaliador devolve os resultados reais em `/labels`, no mesmo modo e com o mesmo `request_id`. As labels seguem a ordem dos voos em `/classify`. Entregas repetidas são contabilizadas uma vez. Em `sandbox` as labels chegam logo após a previsão. Em `live` chegam mais tarde.
+A API guarda cada previsão e a versão do modelo no SQLite. O avaliador devolve os resultados reais em `/labels`, no mesmo modo e com o mesmo `request_id`; as labels seguem a ordem dos voos em `/classify`. Entregas repetidas contam uma vez. Em `sandbox` as labels chegam logo; em `live` chegam mais tarde.
 
 ### Confirmação na VM1
 
@@ -671,99 +548,66 @@ docker exec flight-monitor ls /monitor
 docker logs --tail 30 flight-api
 ```
 
-Para validar com o avaliador, procura nos logs um pedido `sandbox` e a entrega de labels com o mesmo `request_id`. Usa a data prevista desses voos no comando seguinte.
+Para validar com o avaliador, procura nos logs um pedido `sandbox` e a entrega de labels com o mesmo `request_id`, e usa a data prevista desses voos:
 
 ```bash
 docker exec flight-monitor python -m src.monitoring.report --mode sandbox --flight-day 2024-02-01
 ```
 
-O monitor grava os relatórios diários em `/monitor/flight-days/<modo>/<data>.json`. A opção `--flight-day` usa a data do voo, `--day` usa a data UTC em que a API recebeu a previsão e `--round` seleciona um identificador de ronda explícito. Uma label tardia atualiza o desempenho da data e da versão da previsão original.
+O monitor grava relatórios diários em `/monitor/flight-days/<modo>/<data>.json`. `--flight-day` usa a data do voo, `--day` a data UTC de receção e `--round` um identificador de ronda explícito. Uma label tardia atualiza o desempenho da data e da versão da previsão original.
 
 ### Métricas e alertas
 
-O relatório mostra cobertura de labels, matriz de confusão, F1 macro e recall dos atrasos graves, no total, por companhia e por aeroporto de origem. O endpoint `/metrics/` da API expõe contadores de pedidos, latência e erros de escrita.
-
-Com o volume de monitoring partilhado, o mesmo endpoint lê os relatórios diários do monitor. Cada série proveniente desses relatórios identifica o modo (`sandbox` ou `live`). A janela `latest` corresponde ao dia de voo mais recente com relatório nesse modo. A janela `previous` permite acompanhar a chegada de labels ao dia de voo anterior com relatório. As datas mais antigas continuam disponíveis nos ficheiros JSON.
+O relatório mostra cobertura de labels, matriz de confusão, F1 macro e recall dos atrasos graves — no total, por companhia e por aeroporto de origem. O `/metrics/` expõe contadores de pedidos, latência e erros de escrita e, com o volume de monitoring partilhado, lê os relatórios diários do monitor. Cada série identifica o modo (`sandbox`/`live`); a janela `latest` é o dia de voo mais recente com relatório nesse modo e `previous` acompanha a chegada de labels ao dia anterior.
 
 | Métrica Prometheus | Como interpretar |
 |---|---|
-| `flight_monitor_flight_day_timestamp_seconds` | Data dos voos da janela, em segundos Unix à meia-noite UTC. |
-| `flight_monitor_label_coverage_ratio` | Fração de voos com label associada. O valor 1 significa cobertura de 100%. |
-| `flight_monitor_f1_macro` | F1 macro dos voos avaliados. A série aparece a partir da primeira label associada no grupo. |
-| `flight_monitor_f1_comparison` | A etiqueta `measure` distingue o F1 histórico, a queda avaliada (referência menos atual) e o limiar do grupo. |
-| `flight_monitor_evaluated_flights` | Número de voos com resultado associado no grupo. A etiqueta `decision` indica o resultado da regra de F1 ou o motivo que impediu a avaliação. |
-| `flight_monitor_severe_recall_ratio` | Fração dos atrasos graves reais identificados pelo modelo. A série aparece quando o grupo tem pelo menos um atraso grave real. |
-| `flight_monitor_distance_psi` | PSI das distâncias para partidas das 20:45 às 23:59, quando o relatório contínuo inclui a medição. |
-| `flight_monitor_alert_state` | O valor 1 identifica o estado atual em `state` para a regra `kind`. Por exemplo, `state="alert"` indica um alerta ativo e `state="insufficient_data"` indica que faltam observações. |
-| `flight_monitor_input_drift_alert` | O valor 1 indica que o relatório emitiu um alerta para a variável em `feature`. O valor 0 também pode ocorrer quando faltam dados ou referência para avaliar a regra. |
+| `flight_monitor_flight_day_timestamp_seconds` | Data dos voos da janela (segundos Unix à meia-noite UTC). |
+| `flight_monitor_label_coverage_ratio` | Fração de voos com label. 1 = 100% de cobertura. |
+| `flight_monitor_f1_macro` | F1 macro dos voos avaliados; aparece a partir da primeira label associada. |
+| `flight_monitor_f1_comparison` | `measure` distingue F1 histórico, queda avaliada (referência − atual) e limiar do grupo. |
+| `flight_monitor_evaluated_flights` | Nº de voos avaliados; `decision` indica o resultado da regra de F1 ou o motivo da não-avaliação. |
+| `flight_monitor_severe_recall_ratio` | Fração dos atrasos graves reais identificados; aparece quando há ≥ 1 atraso grave real. |
+| `flight_monitor_distance_psi` | PSI das distâncias (20:45–23:59), quando o relatório contínuo o inclui. |
+| `flight_monitor_alert_state` | 1 identifica o estado atual (`state`) da regra (`kind`): `alert`, `insufficient_data`, etc. |
+| `flight_monitor_input_drift_alert` | 1 = alerta para a variável em `feature`. |
 
-As métricas do modelo identificam a versão em `version`. A cobertura, o F1, o recall e os alertas de desempenho usam os mesmos grupos do relatório, por exemplo `all`, `origin/JFK` e `carrier/7`. Quando o relatório ainda não inclui o ensaio de PSI, o estado de `distance_drift` é `not_evaluated`. Para consultar o F1 global em produção, a expressão PromQL é `flight_monitor_f1_macro{mode="live",window="latest",group="all"}`.
+As métricas do modelo identificam a versão em `version` e usam os grupos do relatório (`all`, `origin/JFK`, `carrier/7`, …). F1 global em produção: `flight_monitor_f1_macro{mode="live",window="latest",group="all"}`.
 
-Cada novo treino guarda a referência em `monitoring/reference.json` no MLflow. As entradas vêm da amostra de treino. O desempenho vem do modelo de avaliação no teste histórico, antes de um eventual treino adicional para produção. Quando a referência de desempenho está ausente, o relatório mostra `missing_reference` e continua a calcular as métricas dos voos já avaliados.
+Cada treino guarda a referência em `monitoring/reference.json` no MLflow (inputs da amostra de treino; desempenho do modelo de avaliação no teste histórico). Sem referência de desempenho, o relatório mostra `missing_reference` e continua a calcular as métricas dos voos avaliados. A regra de queda exige ≥ 200 voos com labels na janela e na referência, cobertura ≥ 90% e as três classes presentes em ambas; assinala queda absoluta de F1 macro ≥ 0,05 no total ou ≥ 0,10 por grupo.
 
-Para avaliar uma queda de desempenho, a regra inicial exige 200 voos com labels na janela e na referência, cobertura atual de pelo menos 90% e presença das três classes reais em ambas. O relatório assinala uma queda absoluta de F1 macro de pelo menos 0,05 no total ou 0,10 num grupo. Para acompanhar alterações nas distribuições de entradas, inclui também um ensaio de variação total por origem, companhia e intervalo de distância.
-
-Para ativar o ensaio de PSI de distância no monitor contínuo, definir `MONITOR_TRIAL_LATE_ALERT=1`. O monitor lê `distance-reference-<versão>.json` do volume partilhado ou usa a referência completa da versão quando esta inclui os intervalos do horário. Para instalar a referência da v15 depois de disponibilizar o ficheiro na VM1, usar:
+Para ativar o ensaio de PSI no monitor contínuo: `MONITOR_TRIAL_LATE_ALERT=1`. O monitor lê `distance-reference-<versão>.json` do volume partilhado:
 
 ```bash
 docker cp distance-reference-15.json flight-monitor:/monitor/
 ```
 
-Em staging, os testes HTTP enviam dois voos, repetem a entrega das labels e verificam a cobertura por ronda e data antes de promover a imagem. Em produção, usar uma ronda real de `sandbox` para confirmar este percurso.
+### Prometheus + Grafana
 
-### Consultar as métricas no Prometheus
-
-No computador com ligação à VM1 pela VPN, iniciar o Prometheus a partir da raiz do repositório.
+Do computador com ligação à VM1 (VPN), a partir da raiz do repositório:
 
 ```bash
 docker compose -f infra/monitoring/compose.yml up -d
 ```
 
-O Prometheus consulta `/metrics/` da VM1 na porta 8080 a cada 30 segundos. O endereço predefinido é `10.17.0.212` e pode ser alterado com a variável `FLIGHT_API_IP`. O histórico da recolha fica no volume Docker `prometheus-data`.
+O Prometheus consulta `/metrics/` da VM1 (porta 8080) a cada 30 s; o endereço predefinido é `10.17.0.212` (alterável com `FLIGHT_API_IP`). Verificar [Targets](http://localhost:9090/targets) (`flight-api` deve estar **UP**) e consultar `up{job="flight-api"}`. Suspender mantendo o histórico: `docker compose -f infra/monitoring/compose.yml stop`.
 
-1. Abrir [Targets](http://localhost:9090/targets) e verificar se o alvo `flight-api` aparece como **UP**. Se aparecer **DOWN**, o campo **Last Error** mostra o erro da última recolha.
-2. Na [página de consultas](http://localhost:9090/query), executar `up{job="flight-api"}`. O valor 1 confirma a leitura do endpoint.
-3. Depois de a VM1 receber a versão da API que expõe os relatórios, executar `flight_monitor_label_coverage_ratio{job="flight-api",window="latest",group="all"}`. A tabela identifica o modo e a versão de cada resultado. Uma série aparece quando o monitor tiver gravado o relatório do respetivo modo.
+O mesmo Compose inicia o **Grafana**: abrir o [dashboard de voos](http://localhost:3000/d/laia-flights). Escolher `sandbox`/`live`, a janela `latest`/`previous`, a versão e o **Grupo** (`all`, `origin/JFK`, `carrier/7`). A tabela **Desempenho por companhia e origem** mostra o estado de cada grupo; selecionar um grupo abre os seus gráficos e a **Decisão de F1** explica cada alerta.
 
-Para suspender a recolha e manter o histórico, executar `docker compose -f infra/monitoring/compose.yml stop`.
+> Na validação com o avaliador, a **v18** publicou um PSI de 0,03449 para os voos de `sandbox` de 31/01/2024 — o painel mostrou **Alerta** porque havia ≥ 1000 distâncias válidas e o PSI ultrapassou 0,03. O drift de distribuição e a queda de F1 são avaliados por regras independentes.
 
-### Dashboard local de monitoring
+### Dashboard na VM1
 
-O mesmo comando `docker compose -f infra/monitoring/compose.yml up -d` inicia o Grafana. Abrir o [dashboard de voos](http://localhost:3000/d/laia-flights) no computador onde corre o Docker. O acesso local é de leitura. O Compose carrega a fonte Prometheus e o dashboard guardados em `infra/monitoring/grafana/`.
-
-Para analisar o modelo, escolher `sandbox` ou `live`, a janela `latest` ou `previous` e a versão. O filtro **Grupo** lista os grupos que têm dados no intervalo selecionado. Usar `all` para o resultado global, `origin/JFK` para uma origem ou `carrier/7` para uma companhia. O grupo aplica-se à cobertura, ao desempenho e à regra de queda de F1. O PSI e os alertas de distribuição referem-se ao conjunto de voos do modo, janela e versão.
-
-O topo indica o estado da recolha, a última hora de recolha bem-sucedida e a última data de voo observada no intervalo. Os cartões de cobertura, F1 e recall usam a amostra disponível no fim do intervalo. Quando um novo dia ainda aguarda labels, os gráficos conservam o histórico e os cartões mostram a cobertura atual e a disponibilidade dos resultados desse dia.
-
-A tabela **Desempenho por companhia e origem** mostra o estado de cada grupo para o modo, janela e versão selecionados. Selecionar um grupo na tabela abre os gráficos desse grupo. Um F1 baixo pode ficar sem alerta quando a diferença face à referência histórica do mesmo grupo é inferior ao limiar. O gráfico de PSI mostra na legenda a última medição disponível no intervalo.
-
-Para explicar um alerta, selecionar o grupo e ler **Decisão de F1**. Cada linha compara a versão com a sua própria referência. Por exemplo, passar de 0,45 para 0,33 equivale a uma queda de 0,12 pontos de F1. Num subgrupo com dados suficientes, essa queda ultrapassa o limiar de 0,10. Quando a cobertura é baixa, faltam voos avaliados ou falta uma classe, a coluna **Decisão** indica o motivo e a queda fica por avaliar.
-
-Para validar o deploy, começar pela cobertura de `sandbox` e comparar o valor com `groups.all.coverage` da mesma versão no relatório indicado pela data. Para observar o PSI, ativar o ensaio no monitor contínuo com `MONITOR_TRIAL_LATE_ALERT=1`. O painel marca o limiar experimental de 0,03 e o estado **Por avaliar** indica que o relatório ainda não executou a regra. **Dados insuficientes** indica que a regra ainda não tem observações suficientes para decidir.
-
-Na validação com o avaliador, a v18 publicou um PSI de 0,03449 para os voos de `sandbox` de 31 de janeiro de 2024. O painel mostrou **Alerta** porque havia pelo menos 1 000 distâncias válidas e o PSI ultrapassou 0,03. A alteração na distribuição das distâncias e a queda do F1 são avaliadas por regras independentes.
-
-### Executar o dashboard na VM1
-
-O workflow de deployment copia a configuração de `infra/monitoring` para `~/.local/share/laia-monitoring` do utilizador do runner e arranca os dois serviços. Na VM1, o Prometheus acede à porta 8080 do anfitrião Docker. Para consultar o estado dos serviços:
-
-```bash
-docker ps --filter label=com.docker.compose.project=laia-monitoring
-```
-
-O Prometheus passa a recolher na VM1 mesmo quando o computador pessoal está desligado. O histórico desta instância começa na primeira recolha e fica no volume da VM1. Para consultar o Grafana a partir do computador com VPN e acesso SSH, abrir um túnel na PowerShell e manter essa sessão aberta enquanto se consulta o dashboard.
+O workflow de deployment copia a config de `infra/monitoring` para `~/.local/share/laia-monitoring` do runner e arranca os dois serviços. O Prometheus recolhe na VM1 mesmo com o computador pessoal desligado. Para consultar o Grafana por túnel SSH (PowerShell):
 
 ```powershell
 ssh -N -L 127.0.0.1:3300:127.0.0.1:3000 admin@10.17.0.212
 ```
 
-Abrir o [dashboard da VM1 pelo túnel](http://127.0.0.1:3300/d/laia-flights). Confirmar que **Recolha da API** mostra **UP** e comparar a série de PSI da versão selecionada com `/metrics/` da VM1. A porta local 3300 permite manter o Grafana de desenvolvimento na porta 3000.
+E abrir o [dashboard da VM1](http://127.0.0.1:3300/d/laia-flights).
 
 ---
 
 ## Tecnologias principais
 
-Python 3.12 · scikit-learn · pandas · MLflow · FastAPI · Pydantic · Uvicorn · Docker · Docker Compose · GitHub Actions · GitHub Container Registry · pytest
-
-
-<!-- trigger pipeline after CI/CD cleanup -->
+Python 3.12 · scikit-learn · pandas · numpy · MLflow · FastAPI · Pydantic · Uvicorn · Docker · Docker Compose · GitHub Actions · GitHub Container Registry · Prometheus · Grafana · pytest

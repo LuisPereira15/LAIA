@@ -9,7 +9,7 @@ Only pre-departure fields plus the real delay category are written; no
 post-departure outcome is ever kept. Sandbox feedback is excluded by default
 because its sample is fixed and repeated, which would overweight a few flights.
 """
-from __future__ import annotations
+from __future__ import annotations 
 
 import argparse
 import sqlite3

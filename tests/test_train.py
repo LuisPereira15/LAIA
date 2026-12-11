@@ -1,3 +1,5 @@
+"""Unit tests for the preprocessing pipeline and its FlightInputAdapter."""
+
 from pathlib import Path
 
 import pandas as pd
@@ -13,6 +15,9 @@ from src.preprocessing.pipeline import (
 )
 
 
+# ============================================================ fixtures
+
+
 @pytest.fixture
 def config():
     path = Path("src/config/config.yaml")
@@ -22,6 +27,7 @@ def config():
 
 @pytest.fixture
 def valid_bts_frame():
+    """Three BTS-shaped flights spanning three distinct carriers and days."""
     return pd.DataFrame(
         [
             {
@@ -61,6 +67,27 @@ def valid_bts_frame():
     )
 
 
+@pytest.fixture
+def labels():
+    """One label per row of valid_bts_frame, covering every target class."""
+    return pd.Series(
+        ["on_time", "moderate_delay", "severe_delay"],
+        name="ARR_DELAY_CATEGORY",
+    )
+
+
+@pytest.fixture
+def trained_pipeline(config, valid_bts_frame, labels):
+    """Small RandomForest pipeline fitted on valid_bts_frame."""
+    model = RandomForestClassifier(n_estimators=5, random_state=42)
+    pipeline = build_pipeline(config, model)
+    pipeline.fit(valid_bts_frame, labels)
+    return pipeline
+
+
+# ============================================================ feature column lists
+
+
 def test_base_feature_columns(config):
     columns = base_feature_columns(config)
 
@@ -81,7 +108,7 @@ def test_base_feature_columns(config):
 def test_feature_columns_includes_derived(config):
     columns = feature_columns(config)
 
-    # Base features come first, then derived groups in order.
+    # Base features come first, derived groups follow in order.
     assert columns[: len(base_feature_columns(config))] == base_feature_columns(config)
     assert "IS_WEEKEND" in columns
     assert "ORIGIN_SEVERE_RATE" in columns
@@ -89,14 +116,15 @@ def test_feature_columns_includes_derived(config):
     assert "SCHEDULED_FLIGHTS_IN_HOUR" in columns
 
 
+# ============================================================ FlightInputAdapter
+
+
 def test_input_adapter_accepts_valid_bts_fields(config, valid_bts_frame):
     adapter = FlightInputAdapter(config)
 
     transformed = adapter.fit_transform(valid_bts_frame)
 
-    # Adapter returns the raw base columns, plus YEAR as a transient column
-    # used by FeatureEngineer for the cross-year temporal index. YEAR is
-    # dropped by the feature filter before the ColumnTransformer sees it.
+    # Adapter returns the raw base columns, plus YEAR as a transient column used by FeatureEngineer for the cross-year temporal index. YEAR is.
     assert set(transformed.columns) == set(base_feature_columns(config)) | {"YEAR"}
     assert len(transformed) == len(valid_bts_frame)
 
@@ -121,48 +149,23 @@ def test_input_adapter_rejects_invalid_distance(config, valid_bts_frame):
         adapter.fit_transform(invalid)
 
 
-def test_pipeline_can_train_and_predict(config, valid_bts_frame):
-    y = pd.Series(
-        ["on_time", "moderate_delay", "severe_delay"],
-        name="ARR_DELAY_CATEGORY",
-    )
+# ============================================================ end-to-end pipeline
 
-    model = RandomForestClassifier(
-        n_estimators=5,
-        random_state=42,
-    )
 
-    pipeline = build_pipeline(config, model)
-    pipeline.fit(valid_bts_frame, y)
-
-    predictions = pipeline.predict(valid_bts_frame)
+def test_pipeline_can_train_and_predict(config, valid_bts_frame, trained_pipeline):
+    predictions = trained_pipeline.predict(valid_bts_frame)
 
     assert len(predictions) == len(valid_bts_frame)
-    assert set(predictions).issubset(
-        set(config["features"]["target_classes"])
-    )
+    assert set(predictions).issubset(set(config["features"]["target_classes"]))
 
 
-def test_pipeline_handles_unseen_categories(config, valid_bts_frame):
-    y = pd.Series(
-        ["on_time", "moderate_delay", "severe_delay"],
-        name="ARR_DELAY_CATEGORY",
-    )
-
-    model = RandomForestClassifier(
-        n_estimators=5,
-        random_state=42,
-    )
-
-    pipeline = build_pipeline(config, model)
-    pipeline.fit(valid_bts_frame, y)
-
+def test_pipeline_handles_unseen_categories(config, valid_bts_frame, trained_pipeline):
     unseen = valid_bts_frame.iloc[[0]].copy()
     unseen.loc[unseen.index[0], "ORIGIN"] = "ZZZ"
     unseen.loc[unseen.index[0], "DEST"] = "YYY"
     unseen.loc[unseen.index[0], "OP_CARRIER_AIRLINE_ID"] = 99999
 
-    predictions = pipeline.predict(unseen)
+    predictions = trained_pipeline.predict(unseen)
 
     assert len(predictions) == 1
     assert predictions[0] in config["features"]["target_classes"]
