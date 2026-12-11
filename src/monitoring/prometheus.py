@@ -26,6 +26,10 @@ class DailyReportCollector:
                               labels=[*model, 'kind', 'group', 'state']),
             GaugeMetricFamily('flight_monitor_input_drift_alert', 'One if the daily report emitted an input drift alert for this feature',
                               labels=[*model, 'feature']),
+            GaugeMetricFamily('flight_monitor_f1_comparison', 'Historical F1, absolute drop or alert limit in F1 points',
+                              labels=[*group, 'measure']),
+            GaugeMetricFamily('flight_monitor_evaluated_flights', 'Flights with matched labels and the reported F1 decision',
+                              labels=[*group, 'decision']),
         )
 
     def reports(self):
@@ -43,7 +47,7 @@ class DailyReportCollector:
     def collect(self):
         """Fill fresh gauges on each scrape so revised or missing values are reflected."""
         families = self.describe()
-        flight_day, coverage, f1, recall, psi, alert_state, input_alert = families
+        flight_day, coverage, f1, recall, psi, alert_state, input_alert, comparison, evaluated = families
         for mode, window, report in self.reports():
             day = datetime.fromisoformat(report['flight_day']).replace(tzinfo=timezone.utc)
             flight_day.add_metric([mode, window], day.timestamp())
@@ -58,6 +62,12 @@ class DailyReportCollector:
                         recall.add_metric(labels, values['severe_recall'])
                 for group, check in data.get('performance', {}).items():
                     alert_state.add_metric([*model, 'performance_drop', group, check['status']], 1)
+                    for measure in ('reference', 'f1_drop', 'f1_drop_limit'):
+                        if check.get(measure) is not None:
+                            comparison.add_metric([*model, group, measure], check[measure])
+                    if check.get('matched') is not None:
+                        decision = check.get('reason') or check['status']
+                        evaluated.add_metric([*model, group, decision], check['matched'])
 
                 drift = data.get('distance_drift', {})
                 if drift.get('psi') is not None:

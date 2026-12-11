@@ -86,3 +86,43 @@ jobs:
       # Confirma que o monitor já vê o SQLite partilhado.
       - name: Verify monitor sees the shared journal
         run: docker exec flight-monitor test -s /monitor/events.sqlite
+
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          sparse-checkout: infra/monitoring
+          persist-credentials: false
+
+      - name: Start Prometheus and Grafana
+        env:
+          FLIGHT_API_IP: host-gateway
+        run: |
+          # Os ficheiros montados nos containers têm de sobreviver à limpeza do runner.
+          config_dir="$HOME/.local/share/laia-monitoring"
+          mkdir -p "$config_dir"
+          cp -R infra/monitoring/. "$config_dir/"
+          docker compose -f "$config_dir/compose.yml" up -d --force-recreate
+
+      - name: Verify dashboard and API scrape
+        shell: python3 {0}
+        run: |
+          import json
+          import time
+          from urllib.request import urlopen
+
+          def grafana(path):
+              with urlopen("http://127.0.0.1:3000/api/" + path, timeout=5) as response:
+                  return json.load(response)
+
+          for attempt in range(30):
+              try:
+                  grafana("dashboards/uid/laia-flights")
+                  result = grafana("datasources/proxy/uid/laia-prometheus/api/v1/targets?state=active")
+                  for target in result["data"]["activeTargets"]:
+                      if target["labels"].get("job") == "flight-api" and target["health"] == "up":
+                          print("Dashboard ready. Prometheus is scraping flight-api.")
+                          raise SystemExit(0)
+              except (OSError, ValueError) as error:
+                  print(error)
+              time.sleep(3)
+          raise SystemExit("Grafana dashboard or flight-api scrape unavailable")
