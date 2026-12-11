@@ -1,36 +1,56 @@
 """Classification metrics shared by training and monitoring."""
+
 import numpy as np
 
 
+def _divide_or_zero(numerator, denominator, class_count):
+    """Keep the per-class result at zero where the denominator is zero."""
+    return np.divide(
+        numerator, denominator,
+        out=np.zeros(class_count),
+        where=denominator != 0,
+    )
+
+
 def metrics_from_confusion(cm: np.ndarray, classes: list[str]) -> tuple[dict[str, float], dict[str, dict]]:
-    """Compute global and per-class metrics from a confusion matrix.
+    """Return a flat metrics dictionary and a report for each class.
 
-    Returns a flat metrics dict (for MLflow) and a classification report dict.
+    Rows are actual classes and columns are predicted classes, in the order
+    given by `classes`.
     """
-    support = cm.sum(axis=1)       # true rows per class
-    predicted = cm.sum(axis=0)     # predicted columns per class
-    tp = cm.diagonal()
-    # Divide safely: a class never predicted / never present scores 0 instead of NaN.
-    precision = np.divide(tp, predicted, out=np.zeros(len(classes)), where=predicted != 0)
-    recall = np.divide(tp, support, out=np.zeros(len(classes)), where=support != 0)
-    f1 = np.divide(2 * precision * recall, precision + recall,
-                   out=np.zeros(len(classes)), where=precision + recall != 0)
+    actual_counts = cm.sum(axis=1)
+    predicted_counts = cm.sum(axis=0)
+    true_positives = cm.diagonal()
 
-    total = int(support.sum())
+    class_count = len(classes)
+    precision = _divide_or_zero(true_positives, predicted_counts, class_count)
+    recall = _divide_or_zero(true_positives, actual_counts, class_count)
+    f1 = _divide_or_zero(2 * precision * recall, precision + recall, class_count)
+
+    total = int(actual_counts.sum())
     if not total:
         raise ValueError('Cannot evaluate an empty partition')
     metrics = {
-        'accuracy': float(tp.sum() / total),
-        'balanced_accuracy': float(recall[support > 0].mean()),
+        'accuracy': float(true_positives.sum() / total),
+        'balanced_accuracy': float(recall[actual_counts > 0].mean()),
         'f1_macro': float(f1.mean()),
-        'f1_weighted': float(np.dot(f1, support) / total),
-        'precision_weighted': float(np.dot(precision, support) / total),
-        'recall_weighted': float(np.dot(recall, support) / total),
+        'f1_weighted': float(np.dot(f1, actual_counts) / total),
+        'precision_weighted': float(np.dot(precision, actual_counts) / total),
+        'recall_weighted': float(np.dot(recall, actual_counts) / total),
     }
+
     report = {}
-    for i, cls in enumerate(classes):
-        report[cls] = {'precision': float(precision[i]), 'recall': float(recall[i]),
-                       'f1-score': float(f1[i]), 'support': int(support[i])}
-        for metric, values in [('precision', precision), ('recall', recall), ('f1', f1)]:
-            metrics[f'{metric}_{cls}'] = float(values[i])
+    for index, label in enumerate(classes):
+        class_precision = float(precision[index])
+        class_recall = float(recall[index])
+        class_f1 = float(f1[index])
+        report[label] = {
+            'precision': class_precision,
+            'recall': class_recall,
+            'f1-score': class_f1,
+            'support': int(actual_counts[index]),
+        }
+        metrics[f'precision_{label}'] = class_precision
+        metrics[f'recall_{label}'] = class_recall
+        metrics[f'f1_{label}'] = class_f1
     return metrics, report

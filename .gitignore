@@ -28,7 +28,6 @@ artifacts/training/
 config.yml.example
 
 # Logs of API requests (raw request captures)
-infra/vm1-api/logs/mlflow_smoke.db
 artifacts/monitoring/
 mlflow*.db
 artifacts/training/

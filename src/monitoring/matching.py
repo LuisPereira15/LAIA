@@ -2,32 +2,36 @@
 
 CLASSES = ('on_time', 'moderate_delay', 'severe_delay')
 
-def flight_id(value):
-    if isinstance(value, (str, int)) and not isinstance(value, bool):
-        return str(value).strip() or None
-    return None
+
+def flight_id(value: object) -> str | None:
+    """Return a trimmed flight ID from a string or integer."""
+    if isinstance(value, bool) or not isinstance(value, (str, int)):
+        return None
+    return str(value).strip() or None
 
 
 def _match_by_id(rows, labels):
-    """A partial delivery is safe only when each ID identifies one flight."""
-    positions = {}
+    """Match an ID-based delivery using the flight positions in the batch."""
+    position_by_id = {}
     for position, row in enumerate(rows):
-        key = flight_id(row.get('id'))
-        if key is None:
+        normalized_id = flight_id(row.get('id'))
+        if normalized_id is None:
             continue
-        if key in positions:
+        if normalized_id in position_by_id:
             return {}, 'ambiguous'
-        positions[key] = position
+        position_by_id[normalized_id] = position
 
-    matches = {}
+    labels_by_position = {}
     for item in labels:
-        position = positions.get(flight_id(item.get('flight_id')))
-        if position is None or position in matches:
+        normalized_id = flight_id(item.get('flight_id'))
+        position = position_by_id.get(normalized_id)
+        if position is None or position in labels_by_position:
             return {}, 'ambiguous'
-        if item.get('label') not in CLASSES:
+        label = item.get('label')
+        if label not in CLASSES:
             return {}, 'unverified'
-        matches[position] = item['label']
-    return matches, None
+        labels_by_position[position] = label
+    return labels_by_position, None
 
 
 def _match_delivery(rows, labels, ordered):
@@ -35,33 +39,36 @@ def _match_delivery(rows, labels, ordered):
     if not isinstance(labels, list) or not labels:
         return {}, 'unverified'
 
-    # The evaluator sends one class per flight, in prediction order.
-    if ordered and len(labels) == len(rows) and all(label in CLASSES for label in labels):
+    # A delivery in prediction order needs one valid label per flight.
+    if (
+        ordered
+        and len(labels) == len(rows)
+        and all(label in CLASSES for label in labels)
+    ):
         return dict(enumerate(labels)), None
 
-    # Optional format with an explicit ID for each label.
     if all(isinstance(item, dict) for item in labels):
         return _match_by_id(rows, labels)
     return {}, 'unverified'
 
 
 def reconcile(rows, deliveries, ordered):
-    """Combine valid deliveries. Conflicting results exclude the entire batch."""
-    matched = {}
-    status = 'pending'
+    """Combine valid deliveries and discard the batch if their labels conflict."""
+    matched_labels = {}
+    last_error = None
     for delivery in deliveries:
-        incoming, error = _match_delivery(rows, delivery.get('labels'), ordered)
-        if error:
-            status = error
+        delivery_matches, error = _match_delivery(rows, delivery.get('labels'), ordered)
+        if error is not None:
+            last_error = error
             continue
 
-        for position, label in incoming.items():
-            if position in matched and matched[position] != label:
+        for position, label in delivery_matches.items():
+            if position in matched_labels and matched_labels[position] != label:
                 return {}, 'conflict'
-            matched[position] = label
+            matched_labels[position] = label
 
-    if not matched:
-        return {}, status
-    if len(matched) == len(rows):
-        return matched, 'matched'
-    return matched, 'pending'
+    if not matched_labels:
+        return {}, last_error or 'pending'
+
+    status = 'matched' if len(matched_labels) == len(rows) else 'pending'
+    return matched_labels, status
