@@ -1,128 +1,162 @@
+import json
 from contextlib import closing
 from types import SimpleNamespace
-import json
 
 import pytest
 
 from src.monitoring.alerts import compare_performance, input_alerts
 from src.monitoring.drift import distance_baseline
-from src.monitoring.profile import Profile
 from src.monitoring.flights import input_groups
-from src.monitoring.report import daily_snapshot, report, watch
-from src.monitoring.matching import CLASSES
 from src.monitoring.json_io import write_json
+from src.monitoring.matching import CLASSES
+from src.monitoring.profile import Profile
+from src.monitoring.report import daily_snapshot, report, watch
 from src.monitoring.store import Journal
 
 
 def test_labels_before_prediction_and_conflicting_replay(tmp_path):
     journal = Journal(tmp_path / 'events.sqlite')
-    scope = SimpleNamespace(mode='live', request_id='r', round_id=1)
-    journal.append('labels', scope, {'labels': ['on_time']})
+    request = SimpleNamespace(mode='live', request_id='r', round_id=1)
+    journal.append('labels', request, {'labels': ['on_time']})
     row = {**input_groups('JFK', 7, 100), 'id': None, 'prediction': 'on_time'}
-    payload = {'rows': [row], 'version': '2'}
-    journal.append('prediction', scope, payload)
+    prediction = {'rows': [row], 'version': '2'}
+    journal.append('prediction', request, prediction)
+
+    round_id = str(request.round_id)
     with closing(journal.connect()) as db:
-        assert report(db, 'live', '1', None, True)['batch_status'] == {'matched': 1}
-        journal.append('prediction', scope, {**payload, 'version': '3'})
-        result = report(db, 'live', '1', None, True)
-        assert result['batch_status'] == {'conflicting_predictions': 1}
-        assert result['versions']['2']['groups']['all']['coverage'] == 0
+        before_replay = report(db, request.mode, round_id, day=None, ordered=True)
+        assert before_replay['batch_status'] == {'matched': 1}
+
+        journal.append('prediction', request, {**prediction, 'version': '3'})
+        after_replay = report(db, request.mode, round_id, day=None, ordered=True)
+        assert after_replay['batch_status'] == {'conflicting_predictions': 1}
+        assert after_replay['versions']['2']['groups']['all']['coverage'] == 0
 
 
 def test_performance_drop_and_recovery_by_group(tmp_path):
     journal = Journal(tmp_path / 'events.sqlite')
+    mode = 'sandbox'
+    version = '15'
+    normal_day = '2024-02-01'
+    degraded_day = '2024-02-02'
+    recovery_day = '2024-02-03'
+
     historical = Profile()
-    normal_rows, degraded_rows, truths = [], [], []
-    for i in range(15000):
-        truth = CLASSES[i % 3]
-        subgroup = i < 300
-        groups = input_groups('JFK' if subgroup else 'ATL', 7 if subgroup else 8, 900)
+    normal_rows = []
+    degraded_rows = []
+    true_labels = []
+    for index in range(15_000):
+        class_index = index % 3
+        truth = CLASSES[class_index]
+        affected_flight = index < 300
+        origin, carrier = ('JFK', 7) if affected_flight else ('ATL', 8)
+        groups = input_groups(origin, carrier, 900)
         normal = {**groups, 'id': None, 'prediction': truth}
-        degraded = {**normal, 'prediction': CLASSES[(i + 1) % 3]} if subgroup else normal
+        degraded = {**normal, 'prediction': CLASSES[(class_index + 1) % 3]} if affected_flight else normal
         historical.add(normal, truth)
         normal_rows.append(normal)
         degraded_rows.append(degraded)
-        truths.append(truth)
-    write_json(tmp_path / 'distance-reference-15.json', {
-        'version': '15', 'late_distance_baseline': distance_baseline([100, 300]),
+        true_labels.append(truth)
+
+    write_json(tmp_path / f'distance-reference-{version}.json', {
+        'version': version, 'late_distance_baseline': distance_baseline([100, 300]),
     })
 
-    def snapshot(day):
+    def snapshot_for_day(day):
         with closing(journal.connect()) as db:
-            return daily_snapshot(db, 'sandbox', day, True, tmp_path, False)['versions']['15']
+            snapshot = daily_snapshot(
+                db, mode, day, ordered=True, directory=tmp_path, trial_late_alert=False,
+            )
+        return snapshot['versions'][version]
 
-    def add_predictions(day, rows):
-        scope = SimpleNamespace(mode='sandbox', request_id=day)
-        journal.append('prediction', scope, {
-            'version': '15', 'rows': [dict(row, flight_day=day) for row in rows],
+    def record_predictions(day, rows):
+        request = SimpleNamespace(mode=mode, request_id=day)
+        journal.append('prediction', request, {
+            'version': version,
+            'rows': [dict(row, flight_day=day) for row in rows],
         })
-        return scope
+        return request
 
-    normal = add_predictions('2024-02-01', normal_rows)
-    journal.append('labels', normal, {'labels': truths})
-    assert snapshot('2024-02-01')['performance']['all']['status'] == 'missing_reference'
-    write_json(tmp_path / 'reference-15.json', {**historical.export(), 'version': '15'})
-    assert snapshot('2024-02-01')['alerts'] == []
-    bad = add_predictions('2024-02-02', degraded_rows)
-    before_labels = snapshot('2024-02-02')
+    normal_request = record_predictions(normal_day, normal_rows)
+    journal.append('labels', normal_request, {'labels': true_labels})
+    assert snapshot_for_day(normal_day)['performance']['all']['status'] == 'missing_reference'
+    write_json(tmp_path / f'reference-{version}.json', {**historical.export(), 'version': version})
+    assert snapshot_for_day(normal_day)['alerts'] == []
+
+    degraded_request = record_predictions(degraded_day, degraded_rows)
+    before_labels = snapshot_for_day(degraded_day)
     assert before_labels['alerts'] == []
     assert before_labels['performance']['origin/JFK']['reason'] == 'low_coverage'
     print('Antes das labels: dados insuficientes para avaliar JFK.')
 
-    journal.append('labels', bad, {'labels': truths})
-    degraded = snapshot('2024-02-02')
-    comparisons = degraded['performance']
+    journal.append('labels', degraded_request, {'labels': true_labels})
+    degraded_snapshot = snapshot_for_day(degraded_day)
+    comparisons = degraded_snapshot['performance']
     assert comparisons['all']['current'] == 0.98
     assert comparisons['all']['status'] == 'no_alert'
     assert comparisons['origin/JFK']['current'] == 0
-    assert {alert['group'] for alert in degraded['alerts']} == {'origin/JFK', 'carrier/7'}
-    assert all(alert['kind'] == 'performance_drop' for alert in degraded['alerts'])
+    assert {alert['group'] for alert in degraded_snapshot['alerts']} == {'origin/JFK', 'carrier/7'}
+    assert all(alert['kind'] == 'performance_drop' for alert in degraded_snapshot['alerts'])
     print('Após as labels: F1 global 0,98. Alerta em JFK e na companhia 7.')
 
-    recovered = add_predictions('2024-02-03', normal_rows)
-    journal.append('labels', recovered, {'labels': truths})
-    result = snapshot('2024-02-03')
-    assert result['alerts'] == []
-    assert result['performance']['origin/JFK']['current'] == 1
-    assert result['performance']['origin/JFK']['status'] == 'no_alert'
-    assert snapshot('2024-02-02')['performance']['origin/JFK']['status'] == 'alert'
+    recovery_request = record_predictions(recovery_day, normal_rows)
+    journal.append('labels', recovery_request, {'labels': true_labels})
+    recovery_snapshot = snapshot_for_day(recovery_day)
+    assert recovery_snapshot['alerts'] == []
+    assert recovery_snapshot['performance']['origin/JFK']['current'] == 1
+    assert recovery_snapshot['performance']['origin/JFK']['status'] == 'no_alert'
+    assert snapshot_for_day(degraded_day)['performance']['origin/JFK']['status'] == 'alert'
     print('Dia seguinte: F1 de JFK voltou a 1,00. O dia da queda continua no histórico.')
 
 
 def test_input_drift_is_independent_of_performance():
-    baseline, shifted = Profile(), Profile()
-    for i in range(300):
-        label = CLASSES[i % 3]
+    reference_profile = Profile()
+    observed_profile = Profile()
+    for index in range(300):
+        label = CLASSES[index % 3]
         row = {**input_groups('ATL', 7, 900), 'prediction': label}
-        baseline.add(row, label)
-        shifted.add({**row, 'origin': 'JFK' if i < 150 else 'ATL'}, label)
-    reference = baseline.export()
-    result = shifted.export()
-    assert [alert['kind'] for alert in input_alerts(result, reference)] == ['input_drift']
-    assert compare_performance(result['groups'], reference['groups'])['all']['status'] == 'no_alert'
+        reference_profile.add(row, label)
+        observed_origin = 'JFK' if index < 150 else 'ATL'
+        observed_profile.add({**row, 'origin': observed_origin}, label)
+
+    reference = reference_profile.export()
+    observed = observed_profile.export()
+    alerts = input_alerts(observed, reference)
+    assert [alert['kind'] for alert in alerts] == ['input_drift']
+
+    performance = compare_performance(observed['groups'], reference['groups'])
+    assert performance['all']['status'] == 'no_alert'
 
 
 def test_performance_reports_why_it_cannot_alert():
-    historical = {'f1_macro': 0.90, 'matched': 300, 'matrix': [[100, 0, 0], [0, 100, 0], [0, 0, 100]]}
-    current = {**historical, 'f1_macro': 0.80, 'coverage': 0.90}
+    historical = {
+        'f1_macro': 0.90,
+        'matched': 300,
+        'matrix': [[100, 0, 0], [0, 100, 0], [0, 0, 100]],
+    }
+    observed = {**historical, 'f1_macro': 0.80, 'coverage': 0.90}
+    carrier_group = 'carrier/7'
 
-    def compare(result, baseline=historical):
-        return compare_performance({'carrier/7': result}, {'carrier/7': baseline} if baseline else {})['carrier/7']
+    def compare_carrier(current, baseline=historical):
+        reference_groups = {carrier_group: baseline} if baseline else {}
+        return compare_performance({carrier_group: current}, reference_groups)[carrier_group]
 
-    assert compare(current, None)['status'] == 'missing_reference'
-    assert compare({**current, 'coverage': 0.89})['reason'] == 'low_coverage'
-    assert compare({**current, 'matched': 199})['reason'] == 'too_few_labelled_flights'
-    assert compare(current, {**historical, 'matched': 199})['reason'] == 'too_few_labelled_flights'
-    assert compare({**current, 'matrix': [[200, 0, 0], [0, 100, 0], [0, 0, 0]]})['reason'] == 'missing_class'
-    assert compare(current)['status'] == 'alert'  # Exactly 0.10 F1 drop, with 90% coverage.
-    global_result = compare_performance({'all': {**current, 'f1_macro': 0.85}}, {'all': historical})
+    assert compare_carrier(observed, baseline=None)['status'] == 'missing_reference'
+    assert compare_carrier({**observed, 'coverage': 0.89})['reason'] == 'low_coverage'
+    assert compare_carrier({**observed, 'matched': 199})['reason'] == 'too_few_labelled_flights'
+    assert compare_carrier(observed, baseline={**historical, 'matched': 199})['reason'] == 'too_few_labelled_flights'
+    missing_class_matrix = [[200, 0, 0], [0, 100, 0], [0, 0, 0]]
+    assert compare_carrier({**observed, 'matrix': missing_class_matrix})['reason'] == 'missing_class'
+    assert compare_carrier(observed)['status'] == 'alert'  # Exactly 0.10 F1 drop, with 90% coverage.
+
+    global_result = compare_performance({'all': {**observed, 'f1_macro': 0.85}}, {'all': historical})
     assert global_result['all']['status'] == 'alert'  # Exactly 0.05 F1 drop.
 
 
 def test_worker_tracks_orphan_then_mature_unlabelled_batch(tmp_path, monkeypatch):
     journal = Journal(tmp_path / 'events.sqlite')
-    scope = SimpleNamespace(mode='sandbox', request_id='r', round_id='test')
-    journal.append('labels', scope, {'labels': ['on_time']})
+    request = SimpleNamespace(mode='sandbox', request_id='r', round_id='test')
+    journal.append('labels', request, {'labels': ['on_time']})
     monkeypatch.delenv('MLFLOW_TRACKING_URI', raising=False)
 
     def stop_after_refresh(_):
@@ -130,57 +164,72 @@ def test_worker_tracks_orphan_then_mature_unlabelled_batch(tmp_path, monkeypatch
 
     monkeypatch.setattr('src.monitoring.report.time.sleep', stop_after_refresh)
 
-    def refresh():
+    def read_report_after_refresh():
         with pytest.raises(StopIteration):
-            watch(journal, tmp_path, False, 60, grace_hours=0)
-        path, = (tmp_path / 'reports').glob('*.json')
-        return json.loads(path.read_text())
+            watch(journal, tmp_path, ordered=False, interval=60, grace_hours=0)
+        report_path, = (tmp_path / 'reports').glob('*.json')
+        return json.loads(report_path.read_text())
 
-    assert refresh()['orphan_label_batches'] == 1
+    labels_only_report = read_report_after_refresh()
+    assert labels_only_report['orphan_label_batches'] == 1
+
+    # These labels have no IDs and the worker requires them for matching.
     row = {**input_groups('ATL', 7, None), 'id': None, 'prediction': 'on_time'}
-    journal.append('prediction', scope, {'rows': [row], 'version': '2'})
-    result = refresh()
-    assert result['orphan_label_batches'] == 0
-    assert result['versions']['2']['alerts'] == [{'kind': 'labels_overdue', 'flights': 1}]
+    journal.append('prediction', request, {'rows': [row], 'version': '2'})
+    overdue_report = read_report_after_refresh()
+    assert overdue_report['orphan_label_batches'] == 0
+    assert overdue_report['versions']['2']['alerts'] == [{'kind': 'labels_overdue', 'flights': 1}]
 
 
 def test_worker_reports_late_distance_alert(tmp_path, monkeypatch, caplog):
-    day = '2024-02-01'
-    scope = SimpleNamespace(mode='sandbox', request_id='trial-v15')
+    flight_day = '2024-02-01'
+    version = '15'
+    flight_count = 1_000
+    request = SimpleNamespace(mode='sandbox', request_id='trial-v15')
     journal = Journal(tmp_path / 'events.sqlite')
-    row = {**input_groups('ATL', 7, 100), 'prediction': 'on_time',
-           'flight_day': day, 'departure_hhmm': 2100, 'distance_miles': 100, 'id': None}
-    journal.append('prediction', scope, {'rows': [row] * 1000, 'version': '15'})
+    row = {
+        **input_groups('ATL', 7, 100),
+        'prediction': 'on_time',
+        'flight_day': flight_day,
+        'departure_hhmm': 2100,
+        'distance_miles': 100,
+        'id': None,
+    }
+    journal.append('prediction', request, {'rows': [row] * flight_count, 'version': version})
     performance = Profile()
     performance.add(row, 'on_time')
-    write_json(tmp_path / 'reference-15.json', {**performance.export(), 'version': '15'})
+    write_json(tmp_path / f'reference-{version}.json', {**performance.export(), 'version': version})
     monkeypatch.delenv('MLFLOW_TRACKING_URI', raising=False)
 
-    report_path = tmp_path / 'flight-days' / 'sandbox' / f'{day}.json'
+    report_path = tmp_path / 'flight-days' / request.mode / f'{flight_day}.json'
     snapshots = []
 
+    def install_distance_reference():
+        write_json(tmp_path / f'distance-reference-{version}.json', {
+            'version': version,
+            'late_distance_baseline': distance_baseline([100, 300] * 1000),
+        })
+
+    def deliver_labels():
+        journal.append('labels', request, {'labels': ['on_time'] * flight_count})
+
+    actions_after_refresh = iter((install_distance_reference, deliver_labels))
+
     def after_refresh(_):
-        snapshot = json.loads(report_path.read_text(encoding='utf-8'))['versions']['15']
-        snapshots.append(snapshot)
-        if len(snapshots) == 1:
-            write_json(tmp_path / 'distance-reference-15.json', {
-                'version': '15', 'late_distance_baseline': distance_baseline([100, 300] * 1000),
-            })
-        elif len(snapshots) == 2:
-            journal.append('labels', scope, {'labels': ['on_time'] * 1000})
-        else:
-            raise StopIteration
+        report = json.loads(report_path.read_text(encoding='utf-8'))
+        snapshots.append(report['versions'][version])
+        next(actions_after_refresh)()  # Stops the worker after recording the third snapshot.
 
     monkeypatch.setattr('src.monitoring.report.time.sleep', after_refresh)
     with pytest.raises(StopIteration):
-        watch(journal, tmp_path, True, 60, trial_late_alert=True)
+        watch(journal, tmp_path, ordered=True, interval=60, trial_late_alert=True)
 
     missing, before_labels, after_labels = snapshots
     assert missing['distance_drift']['alert_status'] == 'missing_distance_reference'
     assert before_labels['distance_drift']['alert_status'] == 'alert'
     assert before_labels['groups']['all']['matched'] == 0
     assert before_labels['alerts'][0]['kind'] == 'distance_drift'
-    assert after_labels['groups']['all']['matched'] == 1000
+    assert after_labels['groups']['all']['matched'] == flight_count
     assert after_labels['alerts'] == before_labels['alerts']
     assert sum('Distance drift mode=' in message for message in caplog.messages) == 1
     print('Referência instalada: alerta ativo com 0 labels. Após 1000 labels: PSI mantido e métricas atualizadas.')
